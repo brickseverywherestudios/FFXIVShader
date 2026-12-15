@@ -16,6 +16,8 @@ public sealed class Plugin : IDalamudPlugin
     [PluginService] internal static ICommandManager CommandManager { get; private set; } = null!;
     [PluginService] internal static IGameInteropProvider GameInterop { get; private set; } = null!;
     [PluginService] internal static IPluginLog Log { get; private set; } = null!;
+    [PluginService] internal static IFramework Framework { get; private set; } = null!;
+    [PluginService] internal static IDataManager DataManager { get; private set; } = null!;
 
     private const string CommandName = "/fxshader";
 
@@ -77,6 +79,7 @@ public sealed class Plugin : IDalamudPlugin
         });
 
         PluginInterface.UiBuilder.Draw += windowSystem.Draw;
+        Framework.Update += OnFrameworkUpdate;
         PluginInterface.UiBuilder.OpenMainUi += debugWindow.Toggle;
         PluginInterface.UiBuilder.OpenConfigUi += debugWindow.Toggle;
 
@@ -94,6 +97,7 @@ public sealed class Plugin : IDalamudPlugin
         ipcCapture.UnregisterFunc();
 
         PluginInterface.UiBuilder.Draw -= windowSystem.Draw;
+        Framework.Update -= OnFrameworkUpdate;
         PluginInterface.UiBuilder.OpenMainUi -= debugWindow.Toggle;
         PluginInterface.UiBuilder.OpenConfigUi -= debugWindow.Toggle;
         windowSystem.RemoveAllWindows();
@@ -110,6 +114,8 @@ public sealed class Plugin : IDalamudPlugin
         Volumetric.Dispose();
         RayTest.Dispose();
     }
+
+    private void OnFrameworkUpdate(IFramework framework) => RayTest.Capture.OnFrameworkUpdate();
 
     private void OnCommand(string command, string args)
     {

@@ -35,6 +35,21 @@ distance. In game: it stayed fixed in the world from all angles, sat correctly o
 and was hidden by the player character and props. This verifies the bridge, the fence ordering,
 the camera ray maths (view -> world via the inverted view matrix) and depth occlusion.
 
+## World capture for ray tracing (verified in game, 2026-12-15)
+
+`WorldCapture` walks the live scene graph from `Scene.World.Instance()` (children form a circular
+sibling list): `BgObject` = model (`ModelResourceHandle->ResourceHandle.FileName`) + Position /
+Rotation (quaternion) / Scale; `Terrain` = `TerrainPlates[*]` with `ModelResourceHandle` and a
+world-space `BoundsCenter`. Terrain plate vertices are local to a 64x64 grid cell; placing each plate
+by moving its geometry's bounding-box centre onto `BoundsCenter` is correct (verified). Models are
+parsed with Lumina (`new Model(gameData, path, ModelLod.High)`); `WorldAccel` builds one BLAS per
+unique model and a TLAS of instances (DXR wants the transposed 3x4 of a System.Numerics matrix).
+
+Depth check in a Limsa-area scene: 8,971 instances (8,527 objects + 444 terrain plates), 1,099 unique
+models, 860,769 triangles; capture 0.7 s, GPU build 1.3 s. Buildings, terrain, props and railings
+match the game's depth. Known gaps: characters (not captured yet), alpha-tested foliage (cards traced
+as solid quads; needs texture alpha testing), plus thin edge outlines.
+
 ## Sun direction and shadow cascades (2026-12-14)
 
 Source: two daytime captures from the same spot with the camera turned ~90°

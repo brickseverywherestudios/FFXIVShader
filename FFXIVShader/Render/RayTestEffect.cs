@@ -41,6 +41,16 @@ public sealed unsafe class RayTestEffect : IDisposable
 {
     public volatile bool Enabled;
     public volatile bool PlaceRequested = true;
+    /// <summary>Show the world depth check instead of the test cube (needs a captured world).</summary>
+    public volatile bool ShowWorldCheck;
+    public volatile float Tolerance = 0.02f;
+    public volatile bool TerrainAtCellCentre;
+    private WorldCapture.Result? lastCapture;
+    public volatile bool RebuildRequested;
+    public WorldCapture Capture { get; } = new();
+    public string WorldStatus { get; private set; } = "";
+    private WorldAccel? world;
+    private ID3D12PipelineState* worldPipeline;
     public string Status { get; private set; } = "Off.";
     public string BridgeInfo => bridge == null ? "not started" : bridge.Ready ? $"{bridge.AdapterName}, ray tracing tier {bridge.RaytracingTier}" : "failed: " + bridge.Error;
 
@@ -63,7 +73,7 @@ public sealed unsafe class RayTestEffect : IDisposable
     private struct CameraConstants
     {
         public float P11, P22, Width, Height;
-        public Vector4 Unused;
+        public Vector4 Extra; // world check: (tolerance, max distance, 0, 0)
         public Vector4 InvView0, InvView1, InvView2, InvView3;
     }
 
@@ -147,6 +157,20 @@ float4 PSMain(VsOut i) : SV_Target { return Traced.SampleLevel(PointSamp, i.uv, 
         if (!distancePass.Draw(distanceTex!.View11, distIn, &dp)) { Status = "Distance pass: " + distancePass.Error; return; }
         var ready = bridge.SignalFromDx11();
 
+        // A finished world capture: build its acceleration structures now (one-time hitch).
+        if (Capture.Completed is { } captured)
+        {
+            Capture.Completed = null;
+            lastCapture = captured;
+            BuildWorld(captured);
+        }
+        else if (RebuildRequested && lastCapture != null)
+        {
+            RebuildRequested = false;
+            BuildWorld(lastCapture);
+        }
+        var useWorld = ShowWorldCheck && world?.Tlas != null;
+
         // 2. DX12: (re)build acceleration structures if needed, trace, signal.
         if (tlasDirty) { bridge.WaitIdle(); WriteInstance(); }
         var list = bridge.Begin();
@@ -156,17 +180,18 @@ float4 PSMain(VsOut i) : SV_Target { return Traced.SampleLevel(PointSamp, i.uv, 
         var cc = new CameraConstants
         {
             P11 = cam->ProjectionMatrix.M11, P22 = cam->ProjectionMatrix.M22, Width = w, Height = h,
+            Extra = new Vector4(Tolerance, 3000f, 0, 0),
             InvView0 = new Vector4(inv.M11, inv.M12, inv.M13, 0),
             InvView1 = new Vector4(inv.M21, inv.M22, inv.M23, 0),
             InvView2 = new Vector4(inv.M31, inv.M32, inv.M33, 0),
             InvView3 = new Vector4(inv.M41, inv.M42, inv.M43, 1),
         };
         list->SetComputeRootSignature(rootSignature);
-        list->SetPipelineState(pipeline);
+        list->SetPipelineState(useWorld ? worldPipeline : pipeline);
         var heaps = stackalloc ID3D12DescriptorHeap*[1] { heap };
         list->SetDescriptorHeaps(1, heaps);
         list->SetComputeRoot32BitConstants(0, 24, &cc, 0);
-        list->SetComputeRootShaderResourceView(1, tlas->GetGPUVirtualAddress());
+        list->SetComputeRootShaderResourceView(1, useWorld ? world!.Tlas->GetGPUVirtualAddress() : tlas->GetGPUVirtualAddress());
         list->SetComputeRootDescriptorTable(2, heap->GetGPUDescriptorHandleForHeapStart());
         list->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
         var done = bridge.Submit(ready);
@@ -176,7 +201,25 @@ float4 PSMain(VsOut i) : SV_Target { return Traced.SampleLevel(PointSamp, i.uv, 
         Span<nint> compIn = stackalloc nint[] { (nint)outputTex!.View11.Srv };
         var unused = Vector4.Zero; // the pass has a 16-byte constant buffer it doesn't use
         if (!compositePass.Draw(rtm->ToneAdjustSource, compIn, &unused)) { Status = "Composite pass: " + compositePass.Error; return; }
-        Status = $"Running. Cube at ({cubePosition.X:0.0}, {cubePosition.Y:0.0}, {cubePosition.Z:0.0}).";
+        Status = useWorld
+            ? $"Showing world depth check ({world!.InstanceCount} instances, {world.BlasCount} models)."
+            : $"Running. Cube at ({cubePosition.X:0.0}, {cubePosition.Y:0.0}, {cubePosition.Z:0.0}).";
+    }
+
+    private void BuildWorld(WorldCapture.Result captured)
+    {
+        var start = DateTime.Now;
+        bridge!.WaitIdle();
+        world?.Dispose();
+        world = new WorldAccel(bridge);
+        var list = bridge.Begin();
+        world.Build(list, captured, TerrainAtCellCentre);
+        bridge.Submit(0);
+        bridge.WaitIdle();
+        world.FreeTemporaries();
+        WorldStatus = $"Built {world.BlasCount} models / {world.InstanceCount} instances on the GPU in {(DateTime.Now - start).TotalSeconds:0.0} s " +
+                      $"({captured.Triangles:N0} triangles; capture took {captured.Seconds:0.0} s, {captured.FailedModels} models failed).";
+        Plugin.Log.Information("World: " + WorldStatus);
     }
 
     // ---------------------------------------------------------------- setup
@@ -198,6 +241,18 @@ float4 PSMain(VsOut i) : SV_Target { return Traced.SampleLevel(PointSamp, i.uv, 
             ID3D12PipelineState* pso;
             Check(device->CreateComputePipelineState(&psoDesc, __uuidof<ID3D12PipelineState>(), (void**)&pso), "CreateComputePipelineState");
             pipeline = pso;
+        }
+        var worldBytes = LoadShader("WorldCheck.cso"); // same root signature layout as the test shader
+        fixed (byte* p = worldBytes)
+        {
+            var psoDesc = new D3D12_COMPUTE_PIPELINE_STATE_DESC
+            {
+                pRootSignature = rootSignature,
+                CS = new D3D12_SHADER_BYTECODE { pShaderBytecode = p, BytecodeLength = (nuint)worldBytes.Length },
+            };
+            ID3D12PipelineState* pso;
+            Check(device->CreateComputePipelineState(&psoDesc, __uuidof<ID3D12PipelineState>(), (void**)&pso), "CreateComputePipelineState(world)");
+            worldPipeline = pso;
         }
         var heapDesc = new D3D12_DESCRIPTOR_HEAP_DESC
         {
@@ -363,6 +418,8 @@ float4 PSMain(VsOut i) : SV_Target { return Traced.SampleLevel(PointSamp, i.uv, 
             if (r != 0) ((ID3D12Resource*)r)->Release();
         D3DUtil.Release(ref heap);
         D3DUtil.Release(ref pipeline);
+        D3DUtil.Release(ref worldPipeline);
+        world?.Dispose();
         D3DUtil.Release(ref rootSignature);
         distancePass.Dispose();
         compositePass.Dispose();

@@ -360,6 +360,30 @@ public sealed class DebugWindow : Window
         if (ImGui.Button("Place cube 6 m in front of the camera")) rt.PlaceRequested = true;
         ImGui.TextWrapped($"DX12 device: {rt.BridgeInfo}");
         ImGui.TextWrapped($"Status: {rt.Status}");
+
+        ImGui.Separator();
+        ImGui.TextColored(new Vector4(1f, 0.85f, 0.5f, 1f), "World capture");
+        ImGui.TextWrapped("Copies the scenery that is loaded right now (buildings, props, terrain) into the ray tracer, " +
+                          "from the game's live scene. Characters, effects and water aren't included yet. Expect a hitch.");
+        if (ImGui.Button("Capture world")) rt.Capture.Requested = true;
+        ImGui.TextWrapped(rt.Capture.Status);
+        if (rt.WorldStatus.Length > 0) ImGui.TextWrapped(rt.WorldStatus);
+        var check = rt.ShowWorldCheck;
+        if (ImGui.Checkbox("Show world depth check (instead of the cube)", ref check))
+        {
+            rt.ShowWorldCheck = check;
+            if (check) rt.Enabled = true;
+        }
+        ImGui.TextDisabled("Grey = matches the game. Red = wrong distance. Yellow = missing from our copy. Blue = extra in our copy.");
+        var cell = rt.TerrainAtCellCentre;
+        if (ImGui.Checkbox("Terrain placement: grid-cell centre (try if the ground is red)", ref cell))
+        {
+            rt.TerrainAtCellCentre = cell;
+            rt.RebuildRequested = true;
+        }
+        var tol = rt.Tolerance * 100f;
+        ImGui.SetNextItemWidth(200);
+        if (ImGui.SliderFloat("Tolerance (% of distance)", ref tol, 0.5f, 10f, "%.1f")) rt.Tolerance = tol / 100f;
     }
 
     private void DrawEffects()
