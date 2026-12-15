@@ -1,11 +1,15 @@
 // World capture depth check (cs_6_5, entry "main"). Traces our captured world from the game
-// camera and compares the hit distance with the game's own per-pixel distance:
+// camera (with leaf/cloth cut-outs tested against their textures) and compares the hit distance
+// with the game's own per-pixel distance:
 //   grey   = both hit at the same distance (shaded by distance)
 //   red    = both hit, but at different distances (misplaced / wrong model)
 //   yellow = the game shows a surface, we hit nothing (missing in our copy, e.g. characters)
 //   blue   = we hit something where the game shows sky (extra geometry in our copy)
 
-#define RS "RootConstants(num32BitConstants=24, b0), SRV(t0), DescriptorTable(SRV(t1), UAV(u0))"
+#define RS "RootConstants(num32BitConstants=24, b0), SRV(t0), DescriptorTable(SRV(t1), UAV(u0)), " \
+           "SRV(t5), SRV(t6), SRV(t7), SRV(t8), SRV(t9), SRV(t10)"
+
+#include "RtCommon.hlsli"
 
 cbuffer Camera : register(b0)
 {
@@ -14,7 +18,6 @@ cbuffer Camera : register(b0)
     float4 InvView0; float4 InvView1; float4 InvView2; float4 InvView3;
 };
 
-RaytracingAccelerationStructure Scene : register(t0);
 Texture2D<float> GameDistance : register(t1);
 RWTexture2D<float4> Output : register(u0);
 
@@ -35,11 +38,11 @@ void main(uint2 id : SV_DispatchThreadID)
     ray.TMin = 0.05;
     ray.TMax = MaxDistance;
 
-    RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
-    q.TraceRayInline(Scene, RAY_FLAG_NONE, 0xFF, ray);
-    q.Proceed();
+    RayQuery<RAY_FLAG_NONE> q;
+    q.TraceRayInline(World, RAY_FLAG_NONE, 0xFF, ray);
+    TRACE_WITH_CUTOUTS(q)
 
-    float game = GameDistance[id];
+    float game = abs(GameDistance[id]);
     bool gameSky = game > MaxDistance;
     bool hit = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
     float t = hit ? q.CommittedRayT() : 1e9;

@@ -49,6 +49,10 @@ public sealed unsafe class Dx12Bridge : IDisposable
     private ID3D11Fence* fence11;
     private ulong fenceValue;
     private int slot;
+
+    /// <summary>Frame slot of the current Begin() (0..2). Its previous GPU work is finished, so per-slot upload buffers are safe to overwrite.</summary>
+    public int CurrentSlot => slot;
+    public const int SlotCount = FrameSlots;
     private readonly AutoResetEvent fenceEvent = new(false);
 
     public Dx12Bridge()
@@ -191,7 +195,7 @@ public sealed unsafe class Dx12Bridge : IDisposable
         {
             Check(Device->CreateSharedHandle((ID3D12DeviceChild*)res, null, 0x10000000, null, &handle), "CreateSharedHandle(texture)");
             ID3D11Texture2D* tex11;
-            try { Check(dev11_1->OpenSharedResource1(handle, __uuidof<ID3D11Texture2D>(), (void**)&tex11), "OpenSharedResource1"); }
+            try { Check(dev11_1->OpenSharedResource1(handle, __uuidof<ID3D11Texture2D>(), (void**)&tex11), $"OpenSharedResource1({format}, {width}x{height})"); }
             finally { CloseHandle(handle); }
             var view = OwnTexture.Wrap(dev11, tex11);
             tex11->Release(); // the wrapper holds its own reference

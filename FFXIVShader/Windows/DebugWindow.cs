@@ -123,6 +123,10 @@ public sealed class DebugWindow : Window
         ImGui.Separator();
         ImGui.Spacing();
 
+        DrawReflections();
+        ImGui.Spacing();
+        ImGui.Separator();
+        ImGui.Spacing();
         DrawVolumetric();
         ImGui.Spacing();
         ImGui.Separator();
@@ -132,6 +136,39 @@ public sealed class DebugWindow : Window
         ImGui.Separator();
         ImGui.Spacing();
         DrawTone();
+    }
+
+    private void DrawReflections()
+    {
+        var cfg = plugin.Configuration;
+        var refl = plugin.Reflection;
+        var s = cfg.Reflections;
+        const float w = 280;
+
+        ImGui.TextColored(new Vector4(1f, 0.85f, 0.5f, 1f), "Ray-traced reflections (DX12)");
+        ImGui.TextWrapped("Mirror reflections traced against a 3D copy of the scenery, so they include things off-screen " +
+                          "and behind you. Characters, effects and leaf cut-outs aren't in the 3D copy yet.");
+        if (ImGui.Checkbox("Enable##refl", ref s.Enabled)) cfg.Save();
+        ImGui.SameLine();
+        ImGui.TextDisabled(refl.Status);
+        if (ImGui.Checkbox("Wet ground only (upward-facing surfaces)##refl", ref s.FloorsOnly)) cfg.Save();
+        Slider("Strength##refl", ref s.Strength, 0f, 3f, w, cfg);
+        Slider("Base reflectivity (F0)##refl", ref s.F0, 0f, 0.5f, w, cfg);
+        Slider("Sunlight on hidden reflections##refl", ref s.SunStrength, 0f, 6f, w, cfg);
+        Slider("Skylight on hidden reflections##refl", ref s.AmbientStrength, 0f, 2f, w, cfg);
+        Slider("Sky brightness##refl", ref s.SkyBrightness, 0f, 3f, w, cfg);
+        Slider("Game lights on hidden reflections##refl", ref s.LocalLightStrength, 0f, 4f, w, cfg);
+        Slider("Glow (lanterns, windows)##refl", ref s.EmissiveStrength, 0f, 4f, w, cfg);
+        Slider("Screen-edge blend width##refl", ref s.SeamWidth, 0f, 0.3f, w, cfg);
+        if (ImGui.Checkbox("Match our brightness to the game's automatically##refl", ref s.AutoMatch)) cfg.Save();
+        if (ImGui.Checkbox("Shadows from the game's lights##refl", ref s.LightShadows)) cfg.Save();
+        ImGui.Checkbox("Debug: ray-traced shading everywhere (ignore the game's on-screen colours)##refl", ref s.ForceTraced);
+        ImGui.TextDisabled($"Local lights nearby: {plugin.Reflection.Lights.Lights.Length} (of {plugin.Reflection.Lights.SceneLightCount} in the scene)");
+        Slider("Ray length##refl", ref s.MaxDistance, 20f, 1000f, w, cfg);
+        if (ImGui.Button("Recapture world##refl")) plugin.RayTest.Capture.Requested = true;
+        ImGui.SameLine();
+        ImGui.TextDisabled("(captured automatically on enable and zone change; recapture after walking far)");
+        ImGui.TextWrapped(plugin.RayTest.Capture.Status);
     }
 
     private void DrawVolumetric()

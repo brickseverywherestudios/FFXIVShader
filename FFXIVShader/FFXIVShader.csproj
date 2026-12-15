@@ -30,14 +30,15 @@
   <!-- Compile Shaders/*.hlsl (compute, cs_6_5, entry "main") with DXC and embed the bytecode as "<name>.cso". -->
   <ItemGroup>
     <DxilShader Include="Shaders\*.hlsl" />
-    <None Remove="Shaders\*.hlsl" />
+    <DxilInclude Include="Shaders\*.hlsli" />
+    <None Remove="Shaders\*.hlsl;Shaders\*.hlsli" />
   </ItemGroup>
-  <Target Name="CompileDxilShaders" BeforeTargets="BeforeBuild" Inputs="@(DxilShader)" Outputs="@(DxilShader->'$(IntermediateOutputPath)shaders\%(Filename).cso')">
+  <Target Name="CompileDxilShaders" BeforeTargets="BeforeBuild" Inputs="@(DxilShader);@(DxilInclude)" Outputs="@(DxilShader->'$(IntermediateOutputPath)shaders\%(Filename).cso')">
     <PropertyGroup>
       <DxcExe>$(PkgMicrosoft_Direct3D_DXC)\build\native\bin\x64\dxc.exe</DxcExe>
     </PropertyGroup>
     <MakeDir Directories="$(IntermediateOutputPath)shaders" />
-    <Exec Command="&quot;$(DxcExe)&quot; -nologo -T cs_6_5 -E main -O3 -Fo &quot;$(IntermediateOutputPath)shaders\%(DxilShader.Filename).cso&quot; &quot;%(DxilShader.FullPath)&quot;" />
+    <Exec Command="&quot;$(DxcExe)&quot; -nologo -T cs_6_5 -E main -O3 -I &quot;$(MSBuildProjectDirectory)\Shaders&quot; -Fo &quot;$(IntermediateOutputPath)shaders\%(DxilShader.Filename).cso&quot; &quot;%(DxilShader.FullPath)&quot;" />
   </Target>
   <Target Name="EmbedDxilShaders" AfterTargets="CompileDxilShaders" BeforeTargets="PrepareForBuild">
     <ItemGroup>

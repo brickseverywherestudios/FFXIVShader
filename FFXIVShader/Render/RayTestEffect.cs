@@ -51,6 +51,7 @@ public sealed unsafe class RayTestEffect : IDisposable
     public string WorldStatus { get; private set; } = "";
     private WorldAccel? world;
     private ID3D12PipelineState* worldPipeline;
+    private ID3D12RootSignature* worldRootSignature;
     public string Status { get; private set; } = "Off.";
     public string BridgeInfo => bridge == null ? "not started" : bridge.Ready ? $"{bridge.AdapterName}, ray tracing tier {bridge.RaytracingTier}" : "failed: " + bridge.Error;
 
@@ -80,7 +81,7 @@ public sealed unsafe class RayTestEffect : IDisposable
     [StructLayout(LayoutKind.Sequential)]
     private struct DistanceParams { public float P11, P22, Near, Pad; }
 
-    private const string DistanceHlsl = @"
+    internal const string DistanceHlsl = @"
 Texture2D<float> Depth : register(t0);
 SamplerState PointSamp : register(s0);
 cbuffer Params : register(b0) { float P11; float P22; float Near; float Pad; };
@@ -122,15 +123,53 @@ float4 PSMain(VsOut i) : SV_Target { return Traced.SampleLevel(PointSamp, i.uv, 
 
     public void OnPresent() => appliedThisFrame = false;
 
-    private void RunFrame()
+    /// <summary>The DX12 device, shared with other ray-traced effects (null until first use).</summary>
+    public Dx12Bridge? Bridge => bridge;
+    /// <summary>The captured world's acceleration structures (null until captured and built).</summary>
+    public WorldAccel? World => world;
+
+    /// <summary>Render thread: create the DX12 bridge and test pipelines on first use. False if unavailable.</summary>
+    public bool EnsureBridge()
     {
-        if (bridge == null)
+        if (broken) return false;
+        if (bridge != null) return bridge.Ready;
+        try
         {
             bridge = new Dx12Bridge();
-            if (!bridge.Ready) { broken = true; Status = "DX12 bridge failed: " + bridge.Error; return; }
+            if (!bridge.Ready) { broken = true; Status = "DX12 bridge failed: " + bridge.Error; return false; }
             CreatePipeline();
             CreateGeometry();
+            return true;
         }
+        catch (Exception e)
+        {
+            broken = true;
+            Status = "DX12 setup failed: " + e.Message;
+            Plugin.Log.Error(e, "DX12 setup");
+            return false;
+        }
+    }
+
+    /// <summary>Render thread: if a world capture finished (or a rebuild was asked for), build it now (one-time hitch).</summary>
+    public void ProcessPendingWorld()
+    {
+        if (bridge == null || !bridge.Ready) return;
+        if (Capture.Completed is { } captured)
+        {
+            Capture.Completed = null;
+            lastCapture = captured;
+            BuildWorld(captured);
+        }
+        else if (RebuildRequested && lastCapture != null)
+        {
+            RebuildRequested = false;
+            BuildWorld(lastCapture);
+        }
+    }
+
+    private void RunFrame()
+    {
+        if (!EnsureBridge()) return;
         var rtm = RenderTargetManager.Instance();
         var cam = RenderInfo.GetRenderCamera();
         if (rtm == null || cam == null || rtm->DepthStencil == null || rtm->ToneAdjustSource == null) return;
@@ -155,20 +194,9 @@ float4 PSMain(VsOut i) : SV_Target { return Traced.SampleLevel(PointSamp, i.uv, 
         var dp = new DistanceParams { P11 = cam->ProjectionMatrix.M11, P22 = cam->ProjectionMatrix.M22, Near = cam->NearPlane };
         Span<nint> distIn = stackalloc nint[] { FullscreenPass.Srv(rtm->DepthStencil) };
         if (!distancePass.Draw(distanceTex!.View11, distIn, &dp)) { Status = "Distance pass: " + distancePass.Error; return; }
-        var ready = bridge.SignalFromDx11();
+        var ready = bridge!.SignalFromDx11();
 
-        // A finished world capture: build its acceleration structures now (one-time hitch).
-        if (Capture.Completed is { } captured)
-        {
-            Capture.Completed = null;
-            lastCapture = captured;
-            BuildWorld(captured);
-        }
-        else if (RebuildRequested && lastCapture != null)
-        {
-            RebuildRequested = false;
-            BuildWorld(lastCapture);
-        }
+        ProcessPendingWorld();
         var useWorld = ShowWorldCheck && world?.Tlas != null;
 
         // 2. DX12: (re)build acceleration structures if needed, trace, signal.
@@ -186,13 +214,15 @@ float4 PSMain(VsOut i) : SV_Target { return Traced.SampleLevel(PointSamp, i.uv, 
             InvView2 = new Vector4(inv.M31, inv.M32, inv.M33, 0),
             InvView3 = new Vector4(inv.M41, inv.M42, inv.M43, 1),
         };
-        list->SetComputeRootSignature(rootSignature);
+        list->SetComputeRootSignature(useWorld ? worldRootSignature : rootSignature);
         list->SetPipelineState(useWorld ? worldPipeline : pipeline);
         var heaps = stackalloc ID3D12DescriptorHeap*[1] { heap };
         list->SetDescriptorHeaps(1, heaps);
         list->SetComputeRoot32BitConstants(0, 24, &cc, 0);
         list->SetComputeRootShaderResourceView(1, useWorld ? world!.Tlas->GetGPUVirtualAddress() : tlas->GetGPUVirtualAddress());
         list->SetComputeRootDescriptorTable(2, heap->GetGPUDescriptorHandleForHeapStart());
+        if (useWorld)
+            for (var i = 0; i < 6; i++) list->SetComputeRootShaderResourceView((uint)(3 + i), world!.PoolAddresses[i]);
         list->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
         var done = bridge.Submit(ready);
 
@@ -242,12 +272,15 @@ float4 PSMain(VsOut i) : SV_Target { return Traced.SampleLevel(PointSamp, i.uv, 
             Check(device->CreateComputePipelineState(&psoDesc, __uuidof<ID3D12PipelineState>(), (void**)&pso), "CreateComputePipelineState");
             pipeline = pso;
         }
-        var worldBytes = LoadShader("WorldCheck.cso"); // same root signature layout as the test shader
+        var worldBytes = LoadShader("WorldCheck.cso"); // its own root signature: adds the world buffers (t5..t10)
         fixed (byte* p = worldBytes)
         {
+            ID3D12RootSignature* wrs;
+            Check(device->CreateRootSignature(0, p, (nuint)worldBytes.Length, __uuidof<ID3D12RootSignature>(), (void**)&wrs), "CreateRootSignature(world)");
+            worldRootSignature = wrs;
             var psoDesc = new D3D12_COMPUTE_PIPELINE_STATE_DESC
             {
-                pRootSignature = rootSignature,
+                pRootSignature = worldRootSignature,
                 CS = new D3D12_SHADER_BYTECODE { pShaderBytecode = p, BytecodeLength = (nuint)worldBytes.Length },
             };
             ID3D12PipelineState* pso;
@@ -419,6 +452,7 @@ float4 PSMain(VsOut i) : SV_Target { return Traced.SampleLevel(PointSamp, i.uv, 
         D3DUtil.Release(ref heap);
         D3DUtil.Release(ref pipeline);
         D3DUtil.Release(ref worldPipeline);
+        D3DUtil.Release(ref worldRootSignature);
         world?.Dispose();
         D3DUtil.Release(ref rootSignature);
         distancePass.Dispose();

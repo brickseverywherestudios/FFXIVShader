@@ -35,6 +35,25 @@ distance. In game: it stayed fixed in the world from all angles, sat correctly o
 and was hidden by the player character and props. This verifies the bridge, the fence ordering,
 the camera ray maths (view -> world via the inverted view matrix) and depth occlusion.
 
+## Ray-traced reflections (verified in game, 2026-12-15)
+
+Hybrid reflections (`ReflectionEffect`, `Shaders/Reflect.hlsl`): mirror rays from the G-buffer
+(position from depth, normal from `gBuffers[4]`) traced against the world copy. Hits the game rendered
+on screen use its HDR colour; hidden/off-screen hits are shaded by us. Verified in a housing ward at night:
+off-screen objects (a glowing flower hedge) correctly reflected, 183 FPS on an RTX 5070 Ti at 1080p.
+
+- Materials (bg.shpk, read with Lumina): diffuse texture = `SamplerColorMap0`; constants
+  `0x29AC0223` = g_AlphaThreshold (cut-outs; 142 of 709 materials in the ward),
+  `0x2C2A34DD` = g_DiffuseColor, `0x38A64362` = g_EmissiveColor (97 glowing materials).
+- Characters: `gBuffers[3]` is black exactly on characters; those pixels are excluded (no world copy).
+- Local lights: `Scene.Light` objects -> `Render.Light`: `LightShape` (WorldLight=1 sun/moon, Point=2,
+  Spot=3, Flat=4), `Range`, `FalloffType` (linear/quadratic/cubic), colour*intensity in the private
+  field `ColorIntensity` (read by reflected offset).
+- The sun direction is only on the GPU (shadow constants); a DX11 pass writes it to a shared 1x1 texture.
+- DX12-created RGBA32F textures fail to open in DX11 (`0x80070057`), although DX11 reports the format
+  as shareable; RGBA16F works (tested on this GPU).
+- Our shading's brightness is matched to the game's automatically from pixels where both exist.
+
 ## World capture for ray tracing (verified in game, 2026-12-15)
 
 `WorldCapture` walks the live scene graph from `Scene.World.Instance()` (children form a circular

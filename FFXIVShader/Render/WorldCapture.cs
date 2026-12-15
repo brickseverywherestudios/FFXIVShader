@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Numerics;
 using System.Threading.Tasks;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Scene;
@@ -24,9 +25,29 @@ public sealed unsafe class WorldCapture
     {
         public string Path = "";
         public float[] Positions = Array.Empty<float>(); // xyz per vertex, model space
-        public uint[] Indices = Array.Empty<uint>();
+        public float[] Uvs = Array.Empty<float>();       // uv per vertex (first UV set)
+        public uint[] Indices = Array.Empty<uint>();     // model-local vertex indices
+        public List<Part> Parts = new();                 // one per mesh: its index range and material
         public Vector3 Min, Max;
     }
+
+    /// <summary>One mesh of a model: a range of its index list, drawn with one material.</summary>
+    public readonly record struct Part(uint IndexStart, uint IndexCount, int Material);
+
+    /// <summary>What a ray hit needs of a material: diffuse texture, cut-out threshold, tint and glow.</summary>
+    public readonly record struct MaterialInfo(int Texture, float AlphaThreshold, Vector3 DiffuseColor, Vector3 EmissiveColor);
+
+    /// <summary>A diffuse texture, decoded to a small BGRA8 mip (at most 256 px).</summary>
+    public sealed class TextureData
+    {
+        public int Width, Height;
+        public byte[] Bgra = Array.Empty<byte>();
+    }
+
+    /// <summary>Material constant g_AlphaThreshold (CRC id): present and above 0 on cut-out materials (leaves, cloth edges).</summary>
+    private const uint AlphaThresholdId = 0x29AC0223;
+    /// <summary>Material constants g_DiffuseColor and g_EmissiveColor (CRC ids, bg.shpk).</summary>
+    private const uint DiffuseColorId = 0x2C2A34DD, EmissiveColorId = 0x38A64362;
 
     public readonly record struct Instance(string Path, Matrix4x4 World, bool IsTerrain, Vector3 TerrainCentre);
 
@@ -34,7 +55,11 @@ public sealed unsafe class WorldCapture
     {
         public List<Instance> Instances = new();
         public Dictionary<string, Geometry> Geometries = new();
-        public int BgObjects, TerrainPlates, FailedModels;
+        public List<MaterialInfo> Materials = new();
+        public List<TextureData> Textures = new();
+        public Dictionary<string, int> MaterialIndex = new();
+        public Dictionary<string, int> TextureIndex = new();
+        public int BgObjects, TerrainPlates, FailedModels, FailedMaterials, CutoutMaterials, GlowingMaterials;
         public long Triangles;
         public double Seconds;
     }
@@ -140,7 +165,7 @@ public sealed unsafe class WorldCapture
             foreach (var inst in instances)
             {
                 if (result.Geometries.ContainsKey(inst.Path)) continue;
-                var g = LoadGeometry(data, inst.Path);
+                var g = LoadGeometry(data, inst.Path, result);
                 if (g == null) { result.FailedModels++; result.Geometries[inst.Path] = new Geometry { Path = inst.Path }; continue; }
                 result.Geometries[inst.Path] = g;
                 result.Triangles += g.Indices.Length / 3;
@@ -150,8 +175,9 @@ public sealed unsafe class WorldCapture
             result.Instances.RemoveAll(i => result.Geometries[i.Path].Indices.Length == 0);
             result.Seconds = (DateTime.Now - start).TotalSeconds;
             Status = $"Captured {result.Instances.Count} instances ({bg} objects, {plates} terrain plates), " +
-                     $"{result.Geometries.Count} unique models ({result.FailedModels} failed), {result.Triangles:N0} triangles " +
-                     $"in {result.Seconds:0.0} s. Building on the GPU...";
+                     $"{result.Geometries.Count} unique models ({result.FailedModels} failed), {result.Triangles:N0} triangles, " +
+                     $"{result.Materials.Count} materials ({result.CutoutMaterials} cut-out, {result.GlowingMaterials} glowing, {result.FailedMaterials} failed), " +
+                     $"{result.Textures.Count} textures in {result.Seconds:0.0} s. Building on the GPU...";
             Completed = result;
         }
         catch (Exception e)
@@ -162,36 +188,108 @@ public sealed unsafe class WorldCapture
         finally { busy = false; }
     }
 
-    private static Geometry? LoadGeometry(Lumina.GameData data, string path)
+    private static Geometry? LoadGeometry(Lumina.GameData data, string path, Result result)
     {
         try
         {
             var model = new LuminaModel(data, path, LuminaModel.ModelLod.High, 1);
             var positions = new List<float>();
+            var uvs = new List<float>();
             var indices = new List<uint>();
+            var parts = new List<Part>();
             var min = new Vector3(float.MaxValue);
             var max = new Vector3(float.MinValue);
             foreach (var mesh in model.Meshes)
             {
-                if (mesh?.Vertices == null || mesh.Indices == null) continue;
+                if (mesh?.Vertices == null || mesh.Indices == null || mesh.Indices.Length < 3) continue;
                 var baseVertex = (uint)(positions.Count / 3);
                 foreach (var v in mesh.Vertices)
                 {
                     var p = v.Position ?? Vector4.Zero;
                     positions.Add(p.X); positions.Add(p.Y); positions.Add(p.Z);
+                    var uv = v.UV ?? Vector4.Zero;
+                    uvs.Add(uv.X); uvs.Add(uv.Y);
                     var p3 = new Vector3(p.X, p.Y, p.Z);
                     min = Vector3.Min(min, p3);
                     max = Vector3.Max(max, p3);
                 }
+                var start = (uint)indices.Count;
                 foreach (var i in mesh.Indices) indices.Add(baseVertex + i);
+                parts.Add(new Part(start, (uint)mesh.Indices.Length, LoadMaterial(data, mesh.Material, result)));
             }
             if (indices.Count < 3) return new Geometry { Path = path };
-            return new Geometry { Path = path, Positions = positions.ToArray(), Indices = indices.ToArray(), Min = min, Max = max };
+            return new Geometry
+            {
+                Path = path, Positions = positions.ToArray(), Uvs = uvs.ToArray(), Indices = indices.ToArray(),
+                Parts = parts, Min = min, Max = max,
+            };
         }
         catch (Exception e)
         {
             Plugin.Log.Debug($"Model load failed {path}: {e.Message}");
             return null;
         }
+    }
+
+    /// <summary>Index into result.Materials, or -1 (shaded with a plain colour) if it can't be loaded.</summary>
+    private static int LoadMaterial(Lumina.GameData data, Lumina.Models.Materials.Material? material, Result result)
+    {
+        if (material?.MaterialPath == null) return -1;
+        if (result.MaterialIndex.TryGetValue(material.MaterialPath, out var existing)) return existing;
+        var index = -1;
+        try
+        {
+            material.Update(data);
+            var threshold = 0f;
+            var diffuseColor = Vector3.One;
+            var emissive = Vector3.Zero;
+            var file = material.File;
+            if (file?.Constants != null)
+                foreach (var c in file.Constants)
+                {
+                    var o = c.ValueOffset / 4;
+                    if (c.ConstantId == AlphaThresholdId && c.ValueSize >= 4) threshold = file.ShaderValues[o];
+                    else if (c.ConstantId == DiffuseColorId && c.ValueSize >= 12)
+                        diffuseColor = new Vector3(file.ShaderValues[o], file.ShaderValues[o + 1], file.ShaderValues[o + 2]);
+                    else if (c.ConstantId == EmissiveColorId && c.ValueSize >= 12)
+                        emissive = new Vector3(file.ShaderValues[o], file.ShaderValues[o + 1], file.ShaderValues[o + 2]);
+                }
+            var diffuse = material.Textures?.FirstOrDefault(t => t.TextureUsageSimple == Lumina.Models.Materials.Texture.Usage.Diffuse);
+            var tex = diffuse == null ? -1 : LoadTexture(data, diffuse.TexturePath, result);
+            index = result.Materials.Count;
+            result.Materials.Add(new MaterialInfo(tex, threshold, diffuseColor, emissive));
+            if (threshold > 0) result.CutoutMaterials++;
+            if (emissive.X + emissive.Y + emissive.Z > 0.001f) result.GlowingMaterials++;
+        }
+        catch (Exception e)
+        {
+            result.FailedMaterials++;
+            Plugin.Log.Debug($"Material load failed {material.MaterialPath}: {e.Message}");
+        }
+        result.MaterialIndex[material.MaterialPath] = index;
+        return index;
+    }
+
+    private static int LoadTexture(Lumina.GameData data, string path, Result result)
+    {
+        if (result.TextureIndex.TryGetValue(path, out var existing)) return existing;
+        var index = -1;
+        try
+        {
+            var tex = data.GetFile<Lumina.Data.Files.TexFile>(path);
+            if (tex != null)
+            {
+                // Smallest mip that is still at least 256 px on its long side (or the top one if smaller).
+                var buffer = tex.TextureBuffer;
+                var mip = 0;
+                while (mip + 1 < tex.Header.MipCount && Math.Max(buffer.WidthOfMipmap(mip), buffer.HeightOfMipmap(mip)) > 256) mip++;
+                var small = buffer.Filter(mip, 0, Lumina.Data.Files.TexFile.TextureFormat.B8G8R8A8);
+                index = result.Textures.Count;
+                result.Textures.Add(new TextureData { Width = small.Width, Height = small.Height, Bgra = small.RawData });
+            }
+        }
+        catch (Exception e) { Plugin.Log.Debug($"Texture load failed {path}: {e.Message}"); }
+        result.TextureIndex[path] = index;
+        return index;
     }
 }

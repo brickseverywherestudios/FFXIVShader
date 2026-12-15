@@ -18,6 +18,7 @@ public sealed class Plugin : IDalamudPlugin
     [PluginService] internal static IPluginLog Log { get; private set; } = null!;
     [PluginService] internal static IFramework Framework { get; private set; } = null!;
     [PluginService] internal static IDataManager DataManager { get; private set; } = null!;
+    [PluginService] internal static IClientState ClientState { get; private set; } = null!;
 
     private const string CommandName = "/fxshader";
 
@@ -29,6 +30,7 @@ public sealed class Plugin : IDalamudPlugin
     public AoEffect Ao { get; }
     public VolumetricEffect Volumetric { get; }
     public RayTestEffect RayTest { get; }
+    public ReflectionEffect Reflection { get; }
 
     private readonly WindowSystem windowSystem = new("FFXIVShader");
     private readonly DebugWindow debugWindow;
@@ -48,10 +50,12 @@ public sealed class Plugin : IDalamudPlugin
         Ao = new AoEffect(Configuration.Ao);
         RayTest = new RayTestEffect();
         Volumetric = new VolumetricEffect(Configuration.Volumetric, Path.Combine(PluginInterface.GetPluginConfigDirectory(), "captures"));
+        Reflection = new ReflectionEffect(Configuration.Reflections, RayTest, Volumetric.Sun);
         unsafe
         {
             Recorder.BeforeSetTarget = cmd =>
             {
+                Reflection.OnSetTarget(cmd);   // before the atmosphere: the haze also covers reflections
                 Volumetric.OnSetTarget(cmd);
                 RayTest.OnSetTarget(cmd);
                 Ao.OnSetTarget(cmd);
@@ -61,6 +65,7 @@ public sealed class Plugin : IDalamudPlugin
         }
         Recorder.BeforePresent = () =>
         {
+            Reflection.OnPresent();
             Volumetric.OnPresent();
             RayTest.OnPresent();
             Ao.OnPresent();
@@ -112,10 +117,15 @@ public sealed class Plugin : IDalamudPlugin
         ToneMap.Dispose();
         Ao.Dispose();
         Volumetric.Dispose();
+        Reflection.Dispose();   // before RayTest: it uses RayTest's DX12 bridge
         RayTest.Dispose();
     }
 
-    private void OnFrameworkUpdate(IFramework framework) => RayTest.Capture.OnFrameworkUpdate();
+    private void OnFrameworkUpdate(IFramework framework)
+    {
+        Reflection.OnFrameworkUpdate(ClientState.TerritoryType);
+        RayTest.Capture.OnFrameworkUpdate();
+    }
 
     private void OnCommand(string command, string args)
     {
