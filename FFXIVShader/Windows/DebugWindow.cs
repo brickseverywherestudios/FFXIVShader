@@ -96,6 +96,31 @@ public sealed class DebugWindow : Window
 
     private void DrawShaderPack()
     {
+        if (ImGui.Button("One click: golden hour look"))
+        {
+            // Everything on, tuned for the dramatic screenshot look.
+            var cfg = plugin.Configuration;
+            var vol = VolumetricSettings.Presets[0].Settings.Clone();
+            vol.ShadowBias = cfg.Volumetric.ShadowBias;
+            cfg.Volumetric = vol;
+            plugin.Volumetric.Settings = vol;
+
+            var tone = ToneSettings.Presets[2].Settings.Clone(); // Golden hour
+            tone.Mode = 0;                                       // grade the game's own tonemap
+            cfg.Tone = tone;
+            plugin.ToneMap.Settings = tone;
+            cfg.ToneEnabled = true;
+            plugin.ToneMap.Enabled = true;
+
+            cfg.Ao.Enabled = true;
+            cfg.Ao.Strength = Math.Max(cfg.Ao.Strength, 1.5f);
+            cfg.Save();
+        }
+        ImGui.SameLine();
+        ImGui.TextDisabled("(atmosphere + golden grade + stronger AO)");
+        ImGui.Separator();
+        ImGui.Spacing();
+
         DrawVolumetric();
         ImGui.Spacing();
         ImGui.Separator();
@@ -114,26 +139,71 @@ public sealed class DebugWindow : Window
         var s = cfg.Volumetric;
         const float w = 280;
 
-        ImGui.TextColored(new Vector4(1f, 0.85f, 0.5f, 1f), "Volumetric light (god rays)");
-        ImGui.TextWrapped("Sunlight scattering in the air, blocked by the game's own sun shadows: light shafts and sunlit haze.");
+        ImGui.TextColored(new Vector4(1f, 0.85f, 0.5f, 1f), "Atmosphere");
+        ImGui.TextWrapped("Sun-coloured haze over the whole view distance, light shafts through the game's own sun shadows, " +
+                          "warm sunlight / cool shade relighting, and a wide bloom. Built for screenshots, not FPS.");
 
         if (ImGui.Checkbox("Enable##vol", ref s.Enabled)) cfg.Save();
         ImGui.SameLine();
-        ImGui.TextDisabled($"{vol.Status}  (sun cascades last frame: {vol.Sun.CascadesLastFrame}/5)");
+        ImGui.TextDisabled($"{vol.Status}  (sun cascades: {vol.Sun.CascadesLastFrame}/5)");
 
-        Slider("Intensity##vol", ref s.Intensity, 0f, 10f, w, cfg);
-        ImGui.SetNextItemWidth(w);
-        ImGui.SliderFloat("Haze density##vol", ref s.Density, 0.001f, 0.2f, "%.3f", ImGuiSliderFlags.Logarithmic);
-        SaveWhenDone(cfg);
-        Slider("Glow around the sun##vol", ref s.Anisotropy, 0f, 0.95f, w, cfg);
-        Slider("Max distance##vol", ref s.MaxDistance, 20f, 500f, w, cfg);
-        Slider("Ground hugging##vol", ref s.HeightFalloff, 0f, 0.3f, w, cfg);
-        ImGui.SetNextItemWidth(w);
-        ImGui.SliderInt("Steps (quality)##vol", ref s.Steps, 8, 64);
-        SaveWhenDone(cfg);
-        ImGui.SetNextItemWidth(w);
-        ImGui.ColorEdit3("Light colour##vol", ref s.Color);
-        SaveWhenDone(cfg);
+        ImGui.Text("Preset:");
+        foreach (var (name, preset) in VolumetricSettings.Presets)
+        {
+            ImGui.SameLine();
+            if (ImGui.Button(name + "##volpreset"))
+            {
+                var bias = s.ShadowBias;
+                s = preset.Clone();
+                s.ShadowBias = bias;
+                cfg.Volumetric = s;
+                vol.Settings = s;
+                cfg.Save();
+            }
+        }
+
+        if (ImGui.TreeNode("Haze##vol"))
+        {
+            ImGui.SetNextItemWidth(w);
+            ImGui.SliderFloat("Thickness##vol", ref s.Density, 0.0005f, 0.1f, "%.4f", ImGuiSliderFlags.Logarithmic);
+            SaveWhenDone(cfg);
+            Slider("Thins with height##vol", ref s.HeightFalloff, 0f, 0.1f, w, cfg);
+            Slider("Camera height above haze##vol", ref s.HeightOffset, -50f, 100f, w, cfg);
+            Slider("Glow around the sun##vol", ref s.Anisotropy, 0f, 0.95f, w, cfg);
+            Slider("Sunlight in haze##vol", ref s.Intensity, 0f, 6f, w, cfg);
+            ImGui.SetNextItemWidth(w);
+            ImGui.ColorEdit3("Sunlight colour##vol", ref s.Color);
+            SaveWhenDone(cfg);
+            Slider("Skylight in haze##vol", ref s.AmbientIntensity, 0f, 4f, w, cfg);
+            ImGui.SetNextItemWidth(w);
+            ImGui.ColorEdit3("Skylight colour##vol", ref s.AmbientColor);
+            SaveWhenDone(cfg);
+            Slider("Light shaft range##vol", ref s.MaxDistance, 20f, 300f, w, cfg);
+            ImGui.SetNextItemWidth(w);
+            ImGui.SliderInt("Light shaft quality##vol", ref s.Steps, 8, 96);
+            SaveWhenDone(cfg);
+            ImGui.TreePop();
+        }
+
+        if (ImGui.TreeNode("Sun & shade relighting##vol"))
+        {
+            Slider("Strength##relight", ref s.RelightStrength, 0f, 1f, w, cfg);
+            Slider("Sun boost##relight", ref s.SunBoost, 0f, 3f, w, cfg);
+            ImGui.SetNextItemWidth(w);
+            ImGui.ColorEdit3("Sunlit tint##relight", ref s.SunTint);
+            SaveWhenDone(cfg);
+            ImGui.SetNextItemWidth(w);
+            ImGui.ColorEdit3("Shade tint##relight", ref s.ShadowTint);
+            SaveWhenDone(cfg);
+            ImGui.TreePop();
+        }
+
+        if (ImGui.TreeNode("Bloom##vol"))
+        {
+            Slider("Intensity##bloom", ref s.BloomIntensity, 0f, 2f, w, cfg);
+            Slider("Spread##bloom", ref s.BloomRadius, 0.5f, 3f, w, cfg);
+            ImGui.TreePop();
+        }
 
         if (ImGui.CollapsingHeader("Sun shadow check (calibration)"))
         {

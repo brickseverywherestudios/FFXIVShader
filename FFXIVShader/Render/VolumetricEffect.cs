@@ -10,21 +10,21 @@ using RenderTargetManager = FFXIVClientStructs.FFXIV.Client.Graphics.Render.Rend
 namespace FFXIVShader.Render;
 
 /// <summary>
-/// Effect #3: volumetric sunlight (god rays / sunlit haze), plus a shadow check view.
-///
-/// Shadow lookup (shared): a view-space position goes through each cascade's transform (copied
-/// from the game every frame by <see cref="SunShadow"/>); the first cascade whose (u, v, depth)
-/// lands inside 0..1 is used, and its depth is compared with the game's shadow atlas Unk128
-/// (5 slices of 2048x2048 stacked vertically). Two details are still unverified and are therefore
-/// settings: whether v is flipped inside a slice, and the comparison direction.
-///
-/// Shadow check view (debug): just before the UI, the left half shows the game's own sun-shadow
-/// mask (Unk48), the right half ours, with red where they disagree.
-///
-/// Volumetric light: at the start of the game's bloom/exposure chain (HDR scene complete), march
-/// each view ray in steps, adding light wherever the sample point is in sunlight, weighted by a
-/// forward-scattering phase function and the haze density; then a depth-aware blur and a
-/// fog-style composite into Unk68 (scene * transmittance + scattered light).
+/// Effect #3: the atmosphere. Runs at the start of the game's bloom/exposure chain (HDR scene
+/// complete, first switch to Unk260 after the transparent pass), so the game's own bloom and
+/// auto-exposure still apply on top. Steps:
+///  1. Copy the HDR scene (Unk68) and build a 6-level bloom pyramid from it (13-tap downsample,
+///     tent upsample). The smallest level also gives the scene's average brightness, which scales
+///     the haze so it works day, night and indoors.
+///  2. Light shafts: ray-march each view ray up to MaxDistance, testing the sun shadow map
+///     (mapping decoded from the game's shader, see SunVisibility) at each step.
+///  3. Composite into Unk68:
+///     - relight: warm boost where the game's own sun-shadow mask (Unk48, copied when lighting
+///       starts) says lit and the surface faces the sun; cool skylight tint in shade;
+///     - aerial perspective: exponential height haze over the whole view distance (analytic beyond
+///       the shaft range), sun-coloured and glowing towards the sun, sky-coloured elsewhere;
+///     - bloom.
+/// Also: the sun-shadow check view and the raw shadow dump (calibration/diagnostics).
 /// </summary>
 public sealed unsafe class VolumetricEffect : IDisposable
 {
@@ -36,9 +36,13 @@ public sealed unsafe class VolumetricEffect : IDisposable
     public SunShadow Sun { get; }
     public ShadowDump Dump { get; }
 
-    private readonly FullscreenPass marchPass, compositePass, checkPass;
+    private const int BloomLevels = 6;
+
+    private readonly FullscreenPass marchPass, compositePass, checkPass, downFirstPass, downPass, upPass;
     private readonly OwnTexture scatter = new(DXGI_FORMAT_R16G16B16A16_FLOAT);
-    // The game reuses Unk48 later in the frame, so the check view keeps a copy taken as lighting starts.
+    private readonly OwnTexture sceneCopy = new(DXGI_FORMAT_R16G16B16A16_FLOAT);
+    private readonly OwnTexture[] bloom = new OwnTexture[BloomLevels];
+    // The game reuses Unk48 later in the frame, so we keep a copy taken as lighting starts.
     private readonly OwnTexture maskCopy = new(DXGI_FORMAT_R8_UNORM);
     private bool maskCopied;
     private ID3D11DeviceContext* ctx;
@@ -59,12 +63,16 @@ public sealed unsafe class VolumetricEffect : IDisposable
         public float P11, P22, Near, Width;
         public float Height, MaxDistance, Density, Anisotropy;
         public Vector3 Color; public float Intensity;
-        public int Steps, FlipSliceV, CompareGreater; public float ShadowBias;
+        public int Steps, Unused0, Unused1; public float ShadowBias;
         public Vector4 InvView0, InvView1, InvView2, InvView3; // view -> world (row-vector convention)
-        public float HeightFalloff, CameraHeight, Pad0, Pad1;
+        public float HeightFalloff, HeightOffset, AmbientIntensity, RelightStrength;
+        public Vector3 AmbientColor; public float SunBoost;
+        public Vector3 SunTint; public float BloomIntensity;
+        public Vector3 ShadowTint; public float BloomRadius;
+        public float TexelX, TexelY; public int FirstLevel; public float Pad0;
     }
 
-    // Shared: constants, view-space reconstruction, sun shadow lookup.
+    // Shared: constants, view-space reconstruction, sun shadow lookup, haze density.
     private const string Common = @"
 Texture2D<float> Depth : register(t0);
 Texture2D<float> ShadowAtlas : register(t1);
@@ -75,11 +83,15 @@ cbuffer Params : register(b0)
     float P11; float P22; float Near; float Width;
     float Height; float MaxDistance; float Density; float Anisotropy;
     float3 Color; float Intensity;
-    int Steps; int FlipSliceV; int CompareGreater; float ShadowBias;
+    int Steps; int Unused0; int Unused1; float ShadowBias;
     float4 InvView0; float4 InvView1; float4 InvView2; float4 InvView3;
-    float HeightFalloff; float CameraHeight; float Pad0; float Pad1;
+    float HeightFalloff; float HeightOffset; float AmbientIntensity; float RelightStrength;
+    float3 AmbientColor; float SunBoost;
+    float3 SunTint; float BloomIntensity;
+    float3 ShadowTint; float BloomRadius;
+    float TexelX; float TexelY; int FirstLevel; float Pad0;
 };
-// Copies of the game's per-cascade constants (rows 0-2: view -> shadow u, v, depth) and sun data.
+// Copies of the game's per-cascade constants (rows 0-2: view -> atlas u, v, depth; row 6: distance range) and sun data.
 cbuffer Cascade0 : register(b1) { float4 K0[8]; };
 cbuffer Cascade1 : register(b2) { float4 K1[8]; };
 cbuffer Cascade2 : register(b3) { float4 K2[8]; };
@@ -104,6 +116,8 @@ float3 ViewRay(float2 uv)
     return normalize(float3(ndc.x / P11, ndc.y / P22, -1));
 }
 
+float3 ToWorldDir(float3 v) { return v.x * InvView0.xyz + v.y * InvView1.xyz + v.z * InvView2.xyz; }
+
 float3 ToShadow(int k, float4 p)
 {
     if (k == 0) return float3(dot(K0[0], p), dot(K0[1], p), dot(K0[2], p));
@@ -124,9 +138,9 @@ float2 CascadeRange(int k)
 }
 
 // 1 = sunlit, 0 = in shadow. Matches the game's own shadow-mask shader (decoded from its
-// bytecode, verified at 97-98% pixel agreement): the cascade is chosen by view distance
-// (row 6), its matrix maps straight into the whole atlas (no slice offset), and a point is lit
-// when its depth <= the stored depth. Beyond the last cascade (300 m) counts as lit.
+// bytecode, verified at 97-98% pixel agreement): the cascade is chosen by view distance,
+// its matrix maps straight into the whole atlas, and a point is lit when its depth <= the
+// stored depth. Beyond the last cascade (300 m) counts as lit.
 float SunVisibility(float3 viewPos, int taps)
 {
     float4 p = float4(viewPos, 1);
@@ -157,71 +171,184 @@ float SunVisibility(float3 viewPos, int taps)
     return result;
 }
 
-static const float Bayer[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };
-";
+// Haze density at a height above the camera: thickest at the reference height, thinning upwards.
+float HazeDensity(float heightAboveCamera)
+{
+    return Density * exp(-HeightFalloff * clamp(HeightOffset + heightAboveCamera, -300, 3000));
+}
 
-    private const string MarchHlsl = Common + @"
+// Haze between the camera and distance t along a ray whose world direction has vertical part dirY.
+float OpticalDepth(float t, float dirY)
+{
+    float k = HeightFalloff * dirY;
+    float base = HazeDensity(0);
+    if (abs(k) < 1e-5) return base * t;
+    return base * (1 - exp(clamp(-k * t, -80, 80))) / k;
+}
+
 float Phase(float cosTheta, float g)
 {
     float g2 = g * g;
     return (1 - g2) / (12.5663706 * pow(max(1 + g2 - 2 * g * cosTheta, 1e-4), 1.5));
 }
 
-// Output: rgb = scattered light, a = transmittance (how much of the scene still shows through).
+float Luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
+
+static const float Bayer[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };
+";
+
+    private const string MarchHlsl = Common + @"
+// Output: rgb = sunlight scattered towards the camera within MaxDistance (shadowed by the shadow map).
 float4 PSMain(VsOut i) : SV_Target
 {
     float d = Depth.SampleLevel(PointSamp, i.uv, 0);
     float3 dir = ViewRay(i.uv);
-    float len = d > 0 ? min(length(ViewPos(i.uv)), MaxDistance) : MaxDistance;
+    float dist = d > 0 ? length(ViewPos(i.uv)) : 1e6;
+    float len = min(dist, MaxDistance);
 
     uint2 q = uint2(i.pos.xy) % 4;
     float jitter = (Bayer[q.y * 4 + q.x] + 0.5) / 16;
     float stepLen = len / Steps;
-    float phase = Phase(dot(dir, SunDirView()), Anisotropy);
-    float worldDirY = dot(float4(dir, 0), float4(InvView0.y, InvView1.y, InvView2.y, 0));
+    float dirY = normalize(ToWorldDir(dir)).y;
 
     float3 light = 0;
     float transmittance = 1;
     [loop] for (int s = 0; s < Steps; s++)
     {
         float t = (s + jitter) * stepLen;
-        float heightAboveCam = worldDirY * t;
-        float density = Density * exp(-max(heightAboveCam, -50) * HeightFalloff);
+        float density = HazeDensity(dirY * t);
         float lit = SunVisibility(dir * t, 1);
         light += lit * density * transmittance * stepLen;
         transmittance *= exp(-density * stepLen);
     }
-    return float4(light * phase * Color * Intensity, transmittance);
+    return float4(light * Phase(dot(dir, SunDirView()), Anisotropy) * Color * Intensity, 1);
+}";
+
+    // Bloom pyramid: 13-tap downsample (Karis-weighted on the first level to tame fireflies).
+    private const string DownHlsl = Common + @"
+Texture2D<float4> Src : register(t2);
+float3 S(float2 uv) { return min(max(Src.SampleLevel(LinearSamp, uv, 0).rgb, 0), 60000); }
+float3 KarisGroup(float3 a, float3 b, float3 c, float3 d)
+{
+    float wa = 1 / (1 + Luma(a)), wb = 1 / (1 + Luma(b)), wc = 1 / (1 + Luma(c)), wd = 1 / (1 + Luma(d));
+    return (a * wa + b * wb + c * wc + d * wd) / (wa + wb + wc + wd);
+}
+float4 PSMain(VsOut i) : SV_Target
+{
+    float2 t = float2(TexelX, TexelY);
+    float2 uv = i.uv;
+    float3 a = S(uv + t * float2(-2, -2)), b = S(uv + t * float2(0, -2)), c = S(uv + t * float2(2, -2));
+    float3 d = S(uv + t * float2(-1, -1)), e = S(uv + t * float2(1, -1));
+    float3 f = S(uv + t * float2(-2, 0)), g = S(uv), h = S(uv + t * float2(2, 0));
+    float3 j = S(uv + t * float2(-1, 1)), k = S(uv + t * float2(1, 1));
+    float3 l = S(uv + t * float2(-2, 2)), m = S(uv + t * float2(0, 2)), n = S(uv + t * float2(2, 2));
+    float3 r;
+    if (FirstLevel != 0)
+        r = KarisGroup(d, e, j, k) * 0.5 + (KarisGroup(a, b, f, g) + KarisGroup(b, c, g, h)
+          + KarisGroup(f, g, l, m) + KarisGroup(g, h, m, n)) * 0.125;
+    else
+        r = (d + e + j + k) * 0.125 + (a + b + f + g) * 0.03125 + (b + c + g + h) * 0.03125
+          + (f + g + l + m) * 0.03125 + (g + h + m + n) * 0.03125;
+    return float4(r, 1);
+}";
+
+    // Bloom pyramid: 3x3 tent upsample, added into the next larger level.
+    private const string UpHlsl = Common + @"
+Texture2D<float4> Src : register(t2);
+float4 PSMain(VsOut i) : SV_Target
+{
+    float2 t = float2(TexelX, TexelY) * BloomRadius;
+    float3 r = Src.SampleLevel(LinearSamp, i.uv + t * float2(-1, -1), 0).rgb
+             + Src.SampleLevel(LinearSamp, i.uv + t * float2( 0, -1), 0).rgb * 2
+             + Src.SampleLevel(LinearSamp, i.uv + t * float2( 1, -1), 0).rgb
+             + Src.SampleLevel(LinearSamp, i.uv + t * float2(-1,  0), 0).rgb * 2
+             + Src.SampleLevel(LinearSamp, i.uv, 0).rgb * 4
+             + Src.SampleLevel(LinearSamp, i.uv + t * float2( 1,  0), 0).rgb * 2
+             + Src.SampleLevel(LinearSamp, i.uv + t * float2(-1,  1), 0).rgb
+             + Src.SampleLevel(LinearSamp, i.uv + t * float2( 0,  1), 0).rgb * 2
+             + Src.SampleLevel(LinearSamp, i.uv + t * float2( 1,  1), 0).rgb;
+    return float4(r / 16, 0);
 }";
 
     private const string CompositeHlsl = Common + @"
 Texture2D<float4> Scatter : register(t2);
+Texture2D<float4> Scene : register(t3);
+Texture2D<float> GameMask : register(t4);
+Texture2D<float4> Normals : register(t5);
+Texture2D<float4> Bloom : register(t6);
+Texture2D<float4> Lowest : register(t7);
 
-float4 PSMain(VsOut i) : SV_Target
+// Light shafts, with a depth-aware 4x4 blur that removes the 4x4 jitter pattern without bleeding across edges.
+float3 Shafts(float2 uv, float centre)
 {
-    // Depth-aware 4x4 blur removes the 4x4 jitter pattern without bleeding across edges.
     float2 texel = float2(1 / Width, 1 / Height);
-    float centre = LinearDistance(Depth.SampleLevel(PointSamp, i.uv, 0));
-    float4 sum = 0; float weight = 0;
+    float3 sum = 0; float weight = 0;
     [unroll] for (int y = -2; y <= 1; y++)
     [unroll] for (int x = -2; x <= 1; x++)
     {
-        float2 uv = i.uv + float2(x, y) * texel;
-        float dist = LinearDistance(Depth.SampleLevel(PointSamp, uv, 0));
+        float2 suv = uv + float2(x, y) * texel;
+        float dist = LinearDistance(Depth.SampleLevel(PointSamp, suv, 0));
         float w = exp(-abs(dist - centre) / (centre * 0.05 + 0.05));
-        sum += Scatter.SampleLevel(PointSamp, uv, 0) * w;
+        sum += Scatter.SampleLevel(PointSamp, suv, 0).rgb * w;
         weight += w;
     }
-    return sum / max(weight, 1e-4);     // blended: scene * a + rgb
-}";
+    return sum / max(weight, 1e-4);
+}
 
-    private const string CheckHlsl = Common + @"
-Texture2D<float> GameMask : register(t2);
+// Average scene brightness, from the smallest bloom level (computed before any upsampling).
+float AverageBrightness()
+{
+    float sum = 0;
+    [unroll] for (int y = 0; y < 3; y++)
+    [unroll] for (int x = 0; x < 3; x++)
+        sum += Luma(Lowest.SampleLevel(LinearSamp, float2(x + 0.5, y + 0.5) / 3, 0).rgb);
+    return max(sum / 9, 1e-4);
+}
 
 float4 PSMain(VsOut i) : SV_Target
 {
     float d = Depth.SampleLevel(PointSamp, i.uv, 0);
-    float game = GameMask.SampleLevel(PointSamp, i.uv, 0);
+    bool sky = d <= 0;
+    float3 scene = Scene.SampleLevel(PointSamp, i.uv, 0).rgb;
+    float3 dirV = ViewRay(i.uv);
+    float dist = sky ? 20000 : length(ViewPos(i.uv));
+    float3 dirW = normalize(ToWorldDir(dirV));
+    float3 sunV = SunDirView();
+    float3 sunW = normalize(ToWorldDir(sunV));
+    float sunUp = saturate(sunW.y * 4 + 0.2);                 // fade sun effects as it sets
+    float brightness = AverageBrightness();
+
+    // Relight: warm boosted sunlight where lit and facing the sun, cool skylight in shade.
+    if (!sky && RelightStrength > 0)
+    {
+        float vis = GameMask.SampleLevel(PointSamp, i.uv, 0);
+        float3 n = normalize(Normals.SampleLevel(PointSamp, i.uv, 0).rgb * 2 - 1);
+        float lit = vis * smoothstep(0.0, 0.35, dot(n, sunW)) * sunUp;
+        float3 mult = lerp(ShadowTint, SunTint * (1 + SunBoost), lit);
+        scene *= lerp(1, mult, RelightStrength);
+    }
+
+    // Aerial perspective: height haze over the whole distance.
+    float nearLen = min(dist, MaxDistance);
+    float T = exp(-OpticalDepth(dist, dirW.y));
+    float TNear = exp(-OpticalDepth(nearLen, dirW.y));
+    float phase = Phase(dot(dirV, sunV), Anisotropy);
+    float3 sunNear = Shafts(i.uv, sky ? 1e6 : dist);                             // shadowed
+    float3 sunFar = (TNear - T) * phase * Color * Intensity;                     // beyond shaft range
+    float3 skyLight = (1 - T) * AmbientColor * AmbientIntensity;
+    float3 haze = ((sunNear + sunFar) * sunUp + skyLight) * brightness * 2;
+
+    float3 glow = Bloom.SampleLevel(LinearSamp, i.uv, 0).rgb / 6 * BloomIntensity;
+    return float4(scene * T + haze + glow, 1);
+}";
+
+    private const string CheckHlsl = Common + @"
+Texture2D<float> GameMaskCheck : register(t2);
+
+float4 PSMain(VsOut i) : SV_Target
+{
+    float d = Depth.SampleLevel(PointSamp, i.uv, 0);
+    float game = GameMaskCheck.SampleLevel(PointSamp, i.uv, 0);
     if (d <= 0) return float4(0.2, 0.3, 0.5, 1);                    // sky
     float ours = SunVisibility(ViewPos(i.uv), 4);
     if (i.uv.x < 0.5) return float4(game.xxx, 1);                    // left: game's own mask
@@ -233,18 +360,23 @@ float4 PSMain(VsOut i) : SV_Target
     public VolumetricEffect(VolumetricSettings settings, string captureDir)
     {
         Settings = settings;
-        Dump = new ShadowDump(captureDir);
         Sun = new SunShadow();
-        marchPass = new FullscreenPass("Volumetric march", MarchHlsl, sizeof(Params), FullscreenPass.WriteAll());
-        compositePass = new FullscreenPass("Volumetric composite", CompositeHlsl, sizeof(Params), FullscreenPass.TransmitAndAdd());
+        Dump = new ShadowDump(captureDir);
+        for (var i = 0; i < BloomLevels; i++) bloom[i] = new OwnTexture(DXGI_FORMAT_R16G16B16A16_FLOAT);
+        marchPass = new FullscreenPass("Atmosphere march", MarchHlsl, sizeof(Params), FullscreenPass.WriteAll());
+        compositePass = new FullscreenPass("Atmosphere composite", CompositeHlsl, sizeof(Params), FullscreenPass.OverwriteRgb());
         checkPass = new FullscreenPass("Shadow check", CheckHlsl, sizeof(Params), FullscreenPass.OverwriteRgb());
+        downFirstPass = new FullscreenPass("Bloom down (first)", DownHlsl, sizeof(Params), FullscreenPass.WriteAll());
+        downPass = new FullscreenPass("Bloom down", DownHlsl, sizeof(Params), FullscreenPass.WriteAll());
+        upPass = new FullscreenPass("Bloom up", UpHlsl, sizeof(Params), FullscreenPass.Add());
         try { D3DUtil.GetGameDevice(out ctx, out device); }
         catch (Exception e) { Status = "Init failed: " + e.Message; }
-        foreach (var p in new[] { marchPass, compositePass, checkPass })
+        foreach (var p in new[] { marchPass, compositePass, checkPass, downFirstPass, downPass, upPass })
             if (!p.Ready) Status = "Init failed: " + p.Error;
     }
 
-    private bool Ready => marchPass.Ready && compositePass.Ready && checkPass.Ready && device != null;
+    private bool Ready => marchPass.Ready && compositePass.Ready && checkPass.Ready &&
+                          downFirstPass.Ready && downPass.Ready && upPass.Ready && device != null;
 
     /// <summary>Render thread, from the DoSetTargetCommand hook, BEFORE the game performs the switch.</summary>
     public void OnSetTarget(RenderCommandSetTarget* cmd)
@@ -258,17 +390,17 @@ float4 PSMain(VsOut i) : SV_Target
 
         if (target == (nint)RenderInfo.TextureAt(rtm, LightDiffuseOffset))
         {
-            if (!lightingSeen && ShowShadowCheck) CopyGameMask(rtm);
+            if (!lightingSeen && (ShowShadowCheck || s.Enabled)) CopyGameMask(rtm);
             if (!lightingSeen && Dump.Requested) QueueDump(rtm);
             lightingSeen = true;
         }
         if (lightingSeen && target == (nint)RenderInfo.TextureAt(rtm, UnkE0Offset)) transparentSeen = true;
 
-        // HDR scene complete, bloom/exposure about to start: add the volumetric light.
+        // HDR scene complete, the game's bloom/exposure is about to start: add the atmosphere.
         if (s.Enabled && !done && transparentSeen && target == (nint)RenderInfo.TextureAt(rtm, Unk260Offset))
         {
             done = true;
-            RunVolumetric(rtm);
+            RunAtmosphere(rtm);
         }
 
         // Shadow check view, just before the UI.
@@ -283,7 +415,7 @@ float4 PSMain(VsOut i) : SV_Target
         }
     }
 
-    private Params MakeParams(GameTexture* size)
+    private Params MakeParams(uint width, uint height)
     {
         var s = Settings;
         var cam = RenderInfo.GetRenderCamera();
@@ -292,18 +424,25 @@ float4 PSMain(VsOut i) : SV_Target
             P11 = cam != null ? cam->ProjectionMatrix.M11 : 1.37f,
             P22 = cam != null ? cam->ProjectionMatrix.M22 : 2.43f,
             Near = cam != null ? cam->NearPlane : 0.1f,
-            Width = size->ActualWidth,
-            Height = size->ActualHeight,
+            Width = width,
+            Height = height,
             MaxDistance = Math.Max(5f, s.MaxDistance),
             Density = Math.Max(0f, s.Density),
             Anisotropy = Math.Clamp(s.Anisotropy, -0.95f, 0.95f),
             Color = s.Color,
             Intensity = Math.Max(0f, s.Intensity),
-            Steps = Math.Clamp(s.Steps, 4, 96),
-            FlipSliceV = s.FlipSliceV ? 1 : 0,
-            CompareGreater = s.CompareGreater ? 1 : 0,
+            Steps = Math.Clamp(s.Steps, 4, 128),
             ShadowBias = s.ShadowBias,
             HeightFalloff = Math.Max(0f, s.HeightFalloff),
+            HeightOffset = s.HeightOffset,
+            AmbientIntensity = Math.Max(0f, s.AmbientIntensity),
+            AmbientColor = s.AmbientColor,
+            RelightStrength = Math.Clamp(s.RelightStrength, 0f, 1f),
+            SunBoost = Math.Max(0f, s.SunBoost),
+            SunTint = s.SunTint,
+            ShadowTint = s.ShadowTint,
+            BloomIntensity = Math.Max(0f, s.BloomIntensity),
+            BloomRadius = Math.Max(0.1f, s.BloomRadius),
         };
         if (cam != null)
         {
@@ -316,28 +455,68 @@ float4 PSMain(VsOut i) : SV_Target
                 p.InvView1 = new Vector4(inv.M21, inv.M22, inv.M23, 0);
                 p.InvView2 = new Vector4(inv.M31, inv.M32, inv.M33, 0);
                 p.InvView3 = new Vector4(inv.M41, inv.M42, inv.M43, 1);
-                p.CameraHeight = inv.M42;
             }
         }
         return p;
     }
 
-    private void RunVolumetric(RenderTargetManager* rtm)
+    private void RunAtmosphere(RenderTargetManager* rtm)
     {
         Span<nint> cbs = stackalloc nint[6];
-        if (!Sun.TryGetBuffers(cbs)) { Status = $"Waiting for sun shadows ({Sun.CascadesThisFrame}/5 cascades seen this frame)."; return; }
+        if (!Sun.TryGetBuffers(cbs)) { Status = $"No sun data this frame ({Sun.CascadesThisFrame}/5 cascades; indoors?)."; return; }
         var depth = rtm->DepthStencil;
         var scene = RenderInfo.TextureAt(rtm, Unk68Offset);
+        var normals = rtm->GBuffers[4].Value;
         var atlas = Sun.AtlasSrv;
-        if (depth == null || scene == null || atlas == 0) { Status = "Skipped: a required texture is missing."; return; }
-        if (!scatter.Ensure(device, depth->ActualWidth, depth->ActualHeight)) { Status = "Could not create scatter texture."; return; }
+        if (depth == null || scene == null || normals == null || atlas == 0 || scene->D3D11Texture2D == null)
+        {
+            Status = "Skipped: a required texture is missing.";
+            return;
+        }
+        uint w = scene->ActualWidth, h = scene->ActualHeight;
+        if (!scatter.Ensure(device, w, h) || !sceneCopy.Ensure(device, w, h)) { Status = "Could not create textures."; return; }
+        for (var i = 0; i < BloomLevels; i++)
+            if (!bloom[i].Ensure(device, Math.Max(1u, w >> (i + 1)), Math.Max(1u, h >> (i + 1)))) { Status = "Could not create bloom textures."; return; }
 
-        var p = MakeParams(depth);
         var depthSrv = FullscreenPass.Srv(depth);
+
+        // 1. Copy the HDR scene and build the bloom pyramid from it.
+        ctx->CopyResource((ID3D11Resource*)sceneCopy.Texture, (ID3D11Resource*)scene->D3D11Texture2D);
+        for (var i = 0; i < BloomLevels; i++)
+        {
+            var src = i == 0 ? sceneCopy : bloom[i - 1];
+            var p = MakeParams(w, h);
+            p.TexelX = 1f / src.Width;
+            p.TexelY = 1f / src.Height;
+            p.FirstLevel = i == 0 ? 1 : 0;
+            Span<nint> inputs = stackalloc nint[] { depthSrv, atlas, (nint)src.Srv };
+            var pass = i == 0 ? downFirstPass : downPass;
+            if (!pass.Draw(bloom[i], inputs, &p)) { Status = "Bloom down: " + pass.Error; return; }
+        }
+        for (var i = BloomLevels - 2; i >= 0; i--)
+        {
+            var src = bloom[i + 1];
+            var p = MakeParams(w, h);
+            p.TexelX = 1f / src.Width;
+            p.TexelY = 1f / src.Height;
+            Span<nint> inputs = stackalloc nint[] { depthSrv, atlas, (nint)src.Srv };
+            if (!upPass.Draw(bloom[i], inputs, &p)) { Status = "Bloom up: " + upPass.Error; return; }
+        }
+
+        // 2. Light shafts.
+        var mp = MakeParams(w, h);
         Span<nint> marchIn = stackalloc nint[] { depthSrv, atlas };
-        if (!marchPass.Draw(scatter, marchIn, &p, cbs)) { Status = "March pass: " + marchPass.Error; return; }
-        Span<nint> compIn = stackalloc nint[] { depthSrv, atlas, (nint)scatter.Srv };
-        if (!compositePass.Draw(scene, compIn, &p, cbs)) { Status = "Composite pass: " + compositePass.Error; return; }
+        if (!marchPass.Draw(scatter, marchIn, &mp, cbs)) { Status = "March pass: " + marchPass.Error; return; }
+
+        // 3. Composite into the HDR scene. Without a fresh game mask, relighting is skipped.
+        if (!maskCopied) mp.RelightStrength = 0;
+        var maskSrv = maskCopied ? (nint)maskCopy.Srv : (nint)sceneCopy.Srv;
+        Span<nint> compIn = stackalloc nint[]
+        {
+            depthSrv, atlas, (nint)scatter.Srv, (nint)sceneCopy.Srv, maskSrv,
+            FullscreenPass.Srv(normals), (nint)bloom[0].Srv, (nint)bloom[BloomLevels - 1].Srv,
+        };
+        if (!compositePass.Draw(scene, compIn, &mp, cbs)) { Status = "Composite pass: " + compositePass.Error; return; }
         ranThisFrame = true;
         Status = "Running.";
     }
@@ -353,12 +532,13 @@ float4 PSMain(VsOut i) : SV_Target
 
         var cam = RenderInfo.GetRenderCamera();
         var meta = new System.Text.StringBuilder();
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
         meta.AppendLine($"cascadesThisFrame {Sun.CascadesThisFrame}");
         if (cam != null)
         {
-            meta.AppendLine($"P11 {cam->ProjectionMatrix.M11.ToString("R", System.Globalization.CultureInfo.InvariantCulture)}");
-            meta.AppendLine($"P22 {cam->ProjectionMatrix.M22.ToString("R", System.Globalization.CultureInfo.InvariantCulture)}");
-            meta.AppendLine($"Near {cam->NearPlane.ToString("R", System.Globalization.CultureInfo.InvariantCulture)}");
+            meta.AppendLine($"P11 {cam->ProjectionMatrix.M11.ToString("R", inv)}");
+            meta.AppendLine($"P22 {cam->ProjectionMatrix.M22.ToString("R", inv)}");
+            meta.AppendLine($"Near {cam->NearPlane.ToString("R", inv)}");
             var v = (Matrix4x4)cam->ViewMatrix;
             meta.AppendLine($"View {v.M11} {v.M12} {v.M13} | {v.M21} {v.M22} {v.M23} | {v.M31} {v.M32} {v.M33} | {v.M41} {v.M42} {v.M43}");
         }
@@ -385,10 +565,11 @@ float4 PSMain(VsOut i) : SV_Target
         if (!Sun.TryGetBuffers(cbs)) { CheckStatus = $"No sun shadow data this frame ({Sun.CascadesThisFrame}/5 cascades)."; return; }
         var depth = rtm->DepthStencil;
         var atlas = Sun.AtlasSrv;
-        if (depth == null || !maskCopied || atlas == 0) { CheckStatus = "A required texture is missing."; return; }
-        var p = MakeParams(rtm->ToneAdjustSource);
+        var target = rtm->ToneAdjustSource;
+        if (depth == null || !maskCopied || atlas == 0 || target == null) { CheckStatus = "A required texture is missing."; return; }
+        var p = MakeParams(target->ActualWidth, target->ActualHeight);
         Span<nint> inputs = stackalloc nint[] { FullscreenPass.Srv(depth), atlas, (nint)maskCopy.Srv };
-        CheckStatus = checkPass.Draw(rtm->ToneAdjustSource, inputs, &p, cbs) ? "Showing." : "Failed: " + checkPass.Error;
+        CheckStatus = checkPass.Draw(target, inputs, &p, cbs) ? "Showing." : "Failed: " + checkPass.Error;
     }
 
     /// <summary>Render thread, once per frame from the Present hook.</summary>
@@ -397,6 +578,7 @@ float4 PSMain(VsOut i) : SV_Target
         ranLastFrame = ranThisFrame;
         ranThisFrame = false;
         lightingSeen = transparentSeen = done = checkDrawn = false;
+        maskCopied = false;
         Dump.ReadbackIfPending(ctx);
         Sun.OnPresent();
         if (!Ready) return;
@@ -406,11 +588,11 @@ float4 PSMain(VsOut i) : SV_Target
 
     public void Dispose()
     {
-        marchPass.Dispose();
-        compositePass.Dispose();
-        checkPass.Dispose();
+        foreach (var p in new[] { marchPass, compositePass, checkPass, downFirstPass, downPass, upPass }) p.Dispose();
         scatter.Dispose();
+        sceneCopy.Dispose();
         maskCopy.Dispose();
+        foreach (var b in bloom) b.Dispose();
         Sun.Dispose();
         D3DUtil.Release(ref device);
         D3DUtil.Release(ref ctx);

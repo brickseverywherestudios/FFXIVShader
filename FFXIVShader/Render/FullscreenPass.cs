@@ -114,6 +114,19 @@ public sealed unsafe class FullscreenPass : IDisposable
                                        D3D11_COLOR_WRITE_ENABLE.D3D11_COLOR_WRITE_ENABLE_BLUE),
     };
 
+    /// <summary>Add the output to the target (for building bloom pyramids in our own textures).</summary>
+    public static D3D11_RENDER_TARGET_BLEND_DESC Add() => new()
+    {
+        BlendEnable = true,
+        SrcBlend = D3D11_BLEND.D3D11_BLEND_ONE,
+        DestBlend = D3D11_BLEND.D3D11_BLEND_ONE,
+        BlendOp = D3D11_BLEND_OP.D3D11_BLEND_OP_ADD,
+        SrcBlendAlpha = D3D11_BLEND.D3D11_BLEND_ONE,
+        DestBlendAlpha = D3D11_BLEND.D3D11_BLEND_ONE,
+        BlendOpAlpha = D3D11_BLEND_OP.D3D11_BLEND_OP_ADD,
+        RenderTargetWriteMask = (byte)D3D11_COLOR_WRITE_ENABLE.D3D11_COLOR_WRITE_ENABLE_ALL,
+    };
+
     /// <summary>Write everything (for our own intermediate textures).</summary>
     public static D3D11_RENDER_TARGET_BLEND_DESC WriteAll() => new()
     {
