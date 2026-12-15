@@ -1,0 +1,24 @@
+[
+  {
+    "Author": "brickseverywherestudios",
+    "Name": "FFXIV Shader",
+    "InternalName": "FFXIVShader",
+    "AssemblyVersion": "0.0.1.0",
+    "Punchline": "World-space shader effects injected into the game's own frame, before the UI.",
+    "Description": "Experimental. Milestone 1: render-pipeline reconnaissance (render targets, camera, pass order).",
+    "RepoUrl": "https://github.com/brickseverywherestudios/FFXIVShader",
+    "Tags": [
+      "graphics",
+      "shader",
+      "experimental"
+    ],
+    "ApplicableVersion": "any",
+    "DalamudApiLevel": 15,
+    "IsHide": false,
+    "IsTestingExclusive": false,
+    "LastUpdate": 1797313643,
+    "DownloadLinkInstall": "https://github.com/brickseverywherestudios/FFXIVShader/releases/download/v0.0.1.0/latest.zip",
+    "DownloadLinkUpdate": "https://github.com/brickseverywherestudios/FFXIVShader/releases/download/v0.0.1.0/latest.zip",
+    "DownloadLinkTesting": "https://github.com/brickseverywherestudios/FFXIVShader/releases/download/v0.0.1.0/latest.zip"
+  }
+]
