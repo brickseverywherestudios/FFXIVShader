@@ -18,7 +18,21 @@ This build **draws nothing and changes nothing**. It only observes the renderer:
   tonemapping happens and where the UI starts, which is where we will inject.
 - **Debug IPC**: `FFXIVShader.GetReport` (returns the text report) and `FFXIVShader.CaptureFrame`.
 
-## Build and load (one-time setup)
+## Install from the plugin repository link (no build needed)
+
+1. In game, type `/xlsettings`, open the **Experimental** tab, and under **Custom Plugin Repositories**
+   paste `https://raw.githubusercontent.com/brickseverywherestudios/FFXIVShader/master/repo.json`.
+   Click **+**, tick **Enabled**, then **Save**.
+2. Type `/xlplugins`, search for **FFXIV Shader**, and install it.
+3. New versions show up as updates in `/xlplugins`.
+
+### Publishing a new version
+
+On GitHub, open **Actions > Release > Run workflow**, type a version number higher than the last
+one (for example `0.0.2`) and run it. It builds the plugin, creates a GitHub Release with
+`latest.zip`, and updates `repo.json`. After a few minutes the update appears in game.
+
+## Build and load locally (Dev Plugin, for faster iteration)
 
 1. Build: in this folder run `dotnet build`. The plugin ends up in `FFXIVShader\bin\x64\Debug\`.
 2. In game, type `/xlsettings`, open the **Experimental** tab, and under **Dev Plugin Locations**
