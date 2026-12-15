@@ -35,6 +35,19 @@ distance. In game: it stayed fixed in the world from all angles, sat correctly o
 and was hidden by the player character and props. This verifies the bridge, the fence ordering,
 the camera ray maths (view -> world via the inverted view matrix) and depth occlusion.
 
+## Ray-traced global illumination (verified in game, 2026-12-15)
+
+`GiEffect` + `Shaders/Gi*.hlsl`: one cosine-weighted bounce ray per pixel against the world copy
+(on-screen hits: game colour + last frame's GI x surface colour = multi-bounce over frames; hidden hits:
+the shared `RtShading.hlsli` shading; misses: skylight), ray-traced AO from the same ray, temporal
+accumulation re-projected with last frame's camera (rejected when the remembered distance doesn't
+match), then a 4-pass edge-aware a-trous filter. ~100 FPS on an RTX 5070 Ti at 1080p with everything on.
+
+Lesson: FFXIV's image already contains its own ambient/fill light, so ADDING physical bounce light
+doubles it (interiors blew out to yellow-white). The default composite is exposure-neutral instead:
+GI relative to the scene's average GI brightens/darkens and tints (colour bleeding) without changing
+overall exposure. The physically additive mode stays available at low strength.
+
 ## Ray-traced reflections (verified in game, 2026-12-15)
 
 Hybrid reflections (`ReflectionEffect`, `Shaders/Reflect.hlsl`): mirror rays from the G-buffer

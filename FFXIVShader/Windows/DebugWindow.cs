@@ -123,6 +123,10 @@ public sealed class DebugWindow : Window
         ImGui.Separator();
         ImGui.Spacing();
 
+        DrawGi();
+        ImGui.Spacing();
+        ImGui.Separator();
+        ImGui.Spacing();
         DrawReflections();
         ImGui.Spacing();
         ImGui.Separator();
@@ -136,6 +140,49 @@ public sealed class DebugWindow : Window
         ImGui.Separator();
         ImGui.Spacing();
         DrawTone();
+    }
+
+    private void DrawGi()
+    {
+        var cfg = plugin.Configuration;
+        var gi = plugin.Gi;
+        var s = cfg.Gi;
+        const float w = 280;
+
+        ImGui.TextColored(new Vector4(1f, 0.85f, 0.5f, 1f), "Ray-traced global illumination (DX12)");
+        ImGui.TextWrapped("Light bouncing between surfaces: coloured light bleeding onto nearby walls, interiors filled by " +
+                          "bounced sunlight and lantern light, and ray-traced ambient occlusion. Builds up over a few frames.");
+        if (ImGui.Checkbox("Enable##gi", ref s.Enabled)) cfg.Save();
+        ImGui.SameLine();
+        if (ImGui.Button("Reset to defaults##gi"))
+        {
+            s = new GiSettings { Enabled = s.Enabled };
+            cfg.Gi = s;
+            gi.Settings = s;
+            cfg.Save();
+        }
+        ImGui.SameLine();
+        ImGui.TextDisabled(gi.Status);
+        if (s.Additive) Slider("Bounced light (additive)##gi", ref s.AdditiveStrength, 0f, 2f, w, cfg);
+        else Slider("Bounced light##gi", ref s.Strength, 0f, 2f, w, cfg);
+        if (ImGui.Checkbox("Physically additive (brighter; doubles up with the game's own ambient light)##gi", ref s.Additive)) cfg.Save();
+        Slider("Ambient occlusion##gi", ref s.AoStrength, 0f, 1f, w, cfg);
+        Slider("AO reach (world units)##gi", ref s.AoRadius, 0.2f, 10f, w, cfg);
+        Slider("Multi-bounce (feedback)##gi", ref s.Feedback, 0f, 0.95f, w, cfg);
+        ImGui.SetNextItemWidth(w);
+        ImGui.SliderInt("Smoothing (frames)##gi", ref s.MaxHistory, 1, 128);
+        SaveWhenDone(cfg);
+        if (ImGui.TreeNode("Lighting of hidden surfaces##gi"))
+        {
+            Slider("Sky##gi", ref s.SkyBrightness, 0f, 3f, w, cfg);
+            Slider("Sun##gi", ref s.SunStrength, 0f, 6f, w, cfg);
+            Slider("Ambient##gi", ref s.AmbientStrength, 0f, 2f, w, cfg);
+            Slider("Game lights##gi", ref s.LocalLightStrength, 0f, 4f, w, cfg);
+            Slider("Glow##gi", ref s.EmissiveStrength, 0f, 4f, w, cfg);
+            if (ImGui.Checkbox("Shadows from the game's lights##gi", ref s.LightShadows)) cfg.Save();
+            Slider("Ray length##gi", ref s.MaxDistance, 20f, 1000f, w, cfg);
+            ImGui.TreePop();
+        }
     }
 
     private void DrawReflections()

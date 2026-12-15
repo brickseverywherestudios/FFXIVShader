@@ -18,6 +18,7 @@ public class Configuration : IPluginConfiguration
     public AoSettings Ao { get; set; } = new();
     public VolumetricSettings Volumetric { get; set; } = new();
     public ReflectionSettings Reflections { get; set; } = new();
+    public GiSettings Gi { get; set; } = new();
 
     public void Save() => Plugin.PluginInterface.SavePluginConfig(this);
 }

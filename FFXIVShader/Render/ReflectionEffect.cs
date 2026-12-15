@@ -78,7 +78,7 @@ public sealed unsafe class ReflectionEffect : IDisposable
 
     // Writes the sun direction (world space) into a 1x1 texture for the DX12 side. The direction only
     // exists on the GPU: in the game's shadow constants, copied every frame by SunShadow (bound as b6).
-    private const string SunHlsl = @"
+    internal const string SunHlsl = @"
 cbuffer Params : register(b0) { float4 InvView0; float4 InvView1; float4 InvView2; float4 Valid; };
 cbuffer SunData : register(b6) { float4 SunRows[32]; };
 float4 PSMain(VsOut i) : SV_Target
@@ -93,7 +93,7 @@ float4 PSMain(VsOut i) : SV_Target
 
     // Like RayTestEffect.DistanceHlsl, but character pixels get a NEGATIVE distance so they don't reflect:
     // characters aren't in the world copy, and gBuffers[3] is black exactly on characters.
-    private const string DistanceHlsl = @"
+    internal const string DistanceHlsl = @"
 Texture2D<float> Depth : register(t0);
 Texture2D<float4> MaterialData : register(t1);    // gBuffers[3]
 SamplerState PointSamp : register(s0);
@@ -125,10 +125,11 @@ float4 PSMain(VsOut i) : SV_Target { return Reflection.SampleLevel(PointSamp, i.
     }
 
     /// <summary>Game thread: refresh the local lights; re-capture the world a few seconds after a zone change.</summary>
-    public void OnFrameworkUpdate(uint territory)
+    /// <param name="anyRayTracing">True if any ray-traced effect (reflections, GI) is on: lights and the world must stay current.</param>
+    public void OnFrameworkUpdate(uint territory, bool anyRayTracing)
     {
-        Lights.OnFrameworkUpdate(Settings.Enabled);
-        if (!Settings.Enabled) return;
+        Lights.OnFrameworkUpdate(anyRayTracing);
+        if (!anyRayTracing) return;
         if (territory != lastTerritory)
         {
             lastTerritory = territory;

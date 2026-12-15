@@ -209,6 +209,23 @@ public sealed unsafe class Dx12Bridge : IDisposable
         }
     }
 
+    /// <summary>A DX12-only texture for compute shaders to read and write (UAV), in UNORDERED_ACCESS state.</summary>
+    public ID3D12Resource* CreateTexture(uint width, uint height, DXGI_FORMAT format)
+    {
+        var heap = new D3D12_HEAP_PROPERTIES { Type = D3D12_HEAP_TYPE_DEFAULT, CreationNodeMask = 1, VisibleNodeMask = 1 };
+        var desc = new D3D12_RESOURCE_DESC
+        {
+            Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width = width, Height = height, DepthOrArraySize = 1, MipLevels = 1, Format = format,
+            SampleDesc = new DXGI_SAMPLE_DESC(1, 0), Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        };
+        ID3D12Resource* res;
+        Check(Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, null,
+            __uuidof<ID3D12Resource>(), (void**)&res), "CreateCommittedResource(texture)");
+        return res;
+    }
+
     public ID3D12Resource* CreateBuffer(ulong size, D3D12_HEAP_TYPE heapType, D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES state)
     {
         var heap = new D3D12_HEAP_PROPERTIES { Type = heapType, CreationNodeMask = 1, VisibleNodeMask = 1 };

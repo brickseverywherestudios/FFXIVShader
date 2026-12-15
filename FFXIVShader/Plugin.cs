@@ -31,6 +31,7 @@ public sealed class Plugin : IDalamudPlugin
     public VolumetricEffect Volumetric { get; }
     public RayTestEffect RayTest { get; }
     public ReflectionEffect Reflection { get; }
+    public GiEffect Gi { get; }
 
     private readonly WindowSystem windowSystem = new("FFXIVShader");
     private readonly DebugWindow debugWindow;
@@ -51,10 +52,12 @@ public sealed class Plugin : IDalamudPlugin
         RayTest = new RayTestEffect();
         Volumetric = new VolumetricEffect(Configuration.Volumetric, Path.Combine(PluginInterface.GetPluginConfigDirectory(), "captures"));
         Reflection = new ReflectionEffect(Configuration.Reflections, RayTest, Volumetric.Sun);
+        Gi = new GiEffect(Configuration.Gi, RayTest, Volumetric.Sun, Reflection.Lights);
         unsafe
         {
             Recorder.BeforeSetTarget = cmd =>
             {
+                Gi.OnSetTarget(cmd);           // first: reflections then see the GI-lit scene
                 Reflection.OnSetTarget(cmd);   // before the atmosphere: the haze also covers reflections
                 Volumetric.OnSetTarget(cmd);
                 RayTest.OnSetTarget(cmd);
@@ -65,6 +68,7 @@ public sealed class Plugin : IDalamudPlugin
         }
         Recorder.BeforePresent = () =>
         {
+            Gi.OnPresent();
             Reflection.OnPresent();
             Volumetric.OnPresent();
             RayTest.OnPresent();
@@ -117,13 +121,14 @@ public sealed class Plugin : IDalamudPlugin
         ToneMap.Dispose();
         Ao.Dispose();
         Volumetric.Dispose();
+        Gi.Dispose();           // before RayTest: it uses RayTest's DX12 bridge
         Reflection.Dispose();   // before RayTest: it uses RayTest's DX12 bridge
         RayTest.Dispose();
     }
 
     private void OnFrameworkUpdate(IFramework framework)
     {
-        Reflection.OnFrameworkUpdate(ClientState.TerritoryType);
+        Reflection.OnFrameworkUpdate(ClientState.TerritoryType, Configuration.Reflections.Enabled || Configuration.Gi.Enabled);
         RayTest.Capture.OnFrameworkUpdate();
     }
 
