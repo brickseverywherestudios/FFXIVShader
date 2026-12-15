@@ -41,8 +41,21 @@ Source: two daytime captures from the same spot with the camera turned ~90°
     cascade of both captures. u = 0.5 along the view axis. The cascades are a near-to-far stack;
     cascade 0 covers about the first ~12 m ahead, and each next one covers ~2-3x further.
     cb3 rows 4-7 hold parameters (e.g. row 5 = (1/2048, 1/10240, 1/30, 1) = atlas texel size).
-  - Not yet verified: how (u, v) maps into the 5-slice atlas (likely v_atlas = (k + v) / 5) and the
-    depth-compare direction. Plan: reproduce the game's shadow mask with our own shader and compare.
+  - **Decoded from the game's own shader** (2026-12-15): the shadow-mask pixel shader is in the
+    shader category of the game data (Lumina hash prefix `E3466A82F4DB3AB6`, found by disassembling
+    all ~34k game shaders and matching its constant-buffer layout: CB3[8], CB4[2], one output, a
+    comparison sampler). It shows:
+    - `(u, v, z) = cb3 rows 0-3 · viewPos`, and **(u, v) indexes the whole 2048x10240 atlas directly**:
+      each cascade's matrix already lands in its own fifth (cascade k in v = k/5 .. (k+1)/5).
+      Adding a slice offset (my first guess) was wrong.
+    - **Cascade chosen by view distance**: cb3 row 6 = (from, to, 1/fade width). Measured ranges:
+      -2.9..9.7, 6.7..29, 26..68, 65..145, 142..300 m, with a 1.5 m crossfade.
+    - Compare: **lit when z <= stored depth** (standard). Shadows fade out by 300 m (cb3 rows 4-5).
+    - Soft edges: a 14-tap rotated disc from a 160-entry table, plus PCSS-style blocker search
+      (cb3 row 7). A small normal offset is applied to the position first.
+  - **Verified offline** against raw dumps (`shadowdump-*`: depth, mask, atlas, constants) with this
+    mapping: **98.0% and 97.3%** pixel agreement with the game's mask (game lit fractions 92% and 57%).
+    The rest is along soft shadow edges.
 - Runtime plan (no CPU readback): at the end of each cascade pass, GPU-copy the game's cb3 and cb4
   into our own constant buffers, then bind those in our shaders.
 

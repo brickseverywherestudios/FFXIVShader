@@ -138,13 +138,14 @@ public sealed class DebugWindow : Window
         if (ImGui.CollapsingHeader("Sun shadow check (calibration)"))
         {
             ImGui.TextWrapped("Left half: the game's own sun shadows. Right half: ours, red where they disagree. " +
-                              "Try the two toggles until the right half has (almost) no red.");
+                              "Expect only thin red outlines (the game softens its shadow edges differently).");
             var check = vol.ShowShadowCheck;
             if (ImGui.Checkbox("Show shadow check", ref check)) vol.ShowShadowCheck = check;
             ImGui.SameLine();
             ImGui.TextDisabled(vol.CheckStatus);
-            if (ImGui.Checkbox("Flip slice vertically", ref s.FlipSliceV)) cfg.Save();
-            if (ImGui.Checkbox("Reverse depth comparison", ref s.CompareGreater)) cfg.Save();
+            if (ImGui.Button("Save shadow data for analysis")) vol.Dump.Requested = true;
+            ImGui.SameLine();
+            ImGui.TextDisabled(vol.Dump.Status);
             ImGui.SetNextItemWidth(w);
             ImGui.SliderFloat("Shadow bias", ref s.ShadowBias, 0f, 0.01f, "%.5f", ImGuiSliderFlags.Logarithmic);
             SaveWhenDone(cfg);

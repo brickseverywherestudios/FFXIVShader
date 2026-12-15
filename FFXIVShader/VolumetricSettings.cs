@@ -26,4 +26,5 @@ public class VolumetricSettings
     public bool FlipSliceV = false;
     public bool CompareGreater = false;
     public float ShadowBias = 0.0005f;
+    // FlipSliceV / CompareGreater: obsolete (the mapping is now decoded from the game shader), kept so old configs load.
 }

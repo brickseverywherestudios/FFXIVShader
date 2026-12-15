@@ -34,6 +34,7 @@ public sealed unsafe class VolumetricEffect : IDisposable
     public string Status { get; private set; } = "Off.";
     public string CheckStatus { get; private set; } = "";
     public SunShadow Sun { get; }
+    public ShadowDump Dump { get; }
 
     private readonly FullscreenPass marchPass, compositePass, checkPass;
     private readonly OwnTexture scatter = new(DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -112,31 +113,42 @@ float3 ToShadow(int k, float4 p)
     return float3(dot(K4[0], p), dot(K4[1], p), dot(K4[2], p));
 }
 
-// 1 = sunlit, 0 = in shadow. Outside every cascade counts as lit.
+// Row 6 of each cascade's constants: (from, to) view distance it covers.
+float2 CascadeRange(int k)
+{
+    if (k == 0) return K0[6].xy;
+    if (k == 1) return K1[6].xy;
+    if (k == 2) return K2[6].xy;
+    if (k == 3) return K3[6].xy;
+    return K4[6].xy;
+}
+
+// 1 = sunlit, 0 = in shadow. Matches the game's own shadow-mask shader (decoded from its
+// bytecode, verified at 97-98% pixel agreement): the cascade is chosen by view distance
+// (row 6), its matrix maps straight into the whole atlas (no slice offset), and a point is lit
+// when its depth <= the stored depth. Beyond the last cascade (300 m) counts as lit.
 float SunVisibility(float3 viewPos, int taps)
 {
     float4 p = float4(viewPos, 1);
+    float dist = -viewPos.z;
     float result = 1;
     bool found = false;
     float2 texel = float2(1.0 / 2048.0, 1.0 / 10240.0);
     [unroll] for (int k = 0; k < 5; k++)
     {
-        float3 s = ToShadow(k, p);
-        if (!found && all(s >= 0) && all(s <= 1))
+        float2 range = CascadeRange(k);
+        if (!found && dist > range.x && dist < range.y)
         {
             found = true;
-            float v = FlipSliceV != 0 ? 1 - s.y : s.y;
-            float2 uv = float2(s.x, (k + v) / 5.0);
-            float bias = ShadowBias * (k + 1);
+            float3 s = ToShadow(k, p);
+            float z = saturate(s.z) - ShadowBias;
             float lit = 0;
             [unroll] for (int t = 0; t < 4; t++)
             {
                 if (t < taps)
                 {
                     float2 o = taps > 1 ? (float2(t & 1, t >> 1) - 0.5) * texel : float2(0, 0);
-                    float stored = ShadowAtlas.SampleLevel(PointSamp, uv + o, 0);
-                    lit += CompareGreater != 0 ? (s.z + bias >= stored ? 1.0 : 0.0)
-                                               : (s.z - bias <= stored ? 1.0 : 0.0);
+                    lit += z <= ShadowAtlas.SampleLevel(PointSamp, s.xy + o, 0) ? 1.0 : 0.0;
                 }
             }
             result = lit / taps;
@@ -218,9 +230,10 @@ float4 PSMain(VsOut i) : SV_Target
     return float4(ours.xxx, 1);                                      // right: ours
 }";
 
-    public VolumetricEffect(VolumetricSettings settings)
+    public VolumetricEffect(VolumetricSettings settings, string captureDir)
     {
         Settings = settings;
+        Dump = new ShadowDump(captureDir);
         Sun = new SunShadow();
         marchPass = new FullscreenPass("Volumetric march", MarchHlsl, sizeof(Params), FullscreenPass.WriteAll());
         compositePass = new FullscreenPass("Volumetric composite", CompositeHlsl, sizeof(Params), FullscreenPass.TransmitAndAdd());
@@ -238,7 +251,7 @@ float4 PSMain(VsOut i) : SV_Target
     {
         Sun.OnSetTarget(cmd);
         var s = Settings;
-        if (!Ready || !(s.Enabled || ShowShadowCheck) || cmd->RenderTargetCount < 1) return;
+        if (!Ready || !(s.Enabled || ShowShadowCheck || Dump.Requested) || cmd->RenderTargetCount < 1) return;
         var rtm = RenderTargetManager.Instance();
         if (rtm == null) return;
         var target = (nint)cmd->RenderTargets[0].Value;
@@ -246,6 +259,7 @@ float4 PSMain(VsOut i) : SV_Target
         if (target == (nint)RenderInfo.TextureAt(rtm, LightDiffuseOffset))
         {
             if (!lightingSeen && ShowShadowCheck) CopyGameMask(rtm);
+            if (!lightingSeen && Dump.Requested) QueueDump(rtm);
             lightingSeen = true;
         }
         if (lightingSeen && target == (nint)RenderInfo.TextureAt(rtm, UnkE0Offset)) transparentSeen = true;
@@ -328,6 +342,33 @@ float4 PSMain(VsOut i) : SV_Target
         Status = "Running.";
     }
 
+    private void QueueDump(RenderTargetManager* rtm)
+    {
+        Span<nint> cbs = stackalloc nint[6];
+        if (!Sun.TryGetBuffers(cbs)) return; // try again next frame
+        var depth = rtm->DepthStencil;
+        var mask = RenderInfo.TextureAt(rtm, Unk48Offset);
+        var atlas = RenderInfo.TextureAt(rtm, RenderInfo.OffsetOf("Unk128"));
+        if (depth == null || mask == null || atlas == null) return;
+
+        var cam = RenderInfo.GetRenderCamera();
+        var meta = new System.Text.StringBuilder();
+        meta.AppendLine($"cascadesThisFrame {Sun.CascadesThisFrame}");
+        if (cam != null)
+        {
+            meta.AppendLine($"P11 {cam->ProjectionMatrix.M11.ToString("R", System.Globalization.CultureInfo.InvariantCulture)}");
+            meta.AppendLine($"P22 {cam->ProjectionMatrix.M22.ToString("R", System.Globalization.CultureInfo.InvariantCulture)}");
+            meta.AppendLine($"Near {cam->NearPlane.ToString("R", System.Globalization.CultureInfo.InvariantCulture)}");
+            var v = (Matrix4x4)cam->ViewMatrix;
+            meta.AppendLine($"View {v.M11} {v.M12} {v.M13} | {v.M21} {v.M22} {v.M23} | {v.M31} {v.M32} {v.M33} | {v.M41} {v.M42} {v.M43}");
+        }
+        Dump.Queue(ctx, device,
+            new[] { ("depth.bin", (nint)depth->D3D11Texture2D), ("mask.bin", (nint)mask->D3D11Texture2D), ("atlas.bin", (nint)atlas->D3D11Texture2D) },
+            new[] { ("cascade0.txt", cbs[0]), ("cascade1.txt", cbs[1]), ("cascade2.txt", cbs[2]),
+                    ("cascade3.txt", cbs[3]), ("cascade4.txt", cbs[4]), ("sun.txt", cbs[5]) },
+            meta.ToString());
+    }
+
     private void CopyGameMask(RenderTargetManager* rtm)
     {
         maskCopied = false;
@@ -356,6 +397,7 @@ float4 PSMain(VsOut i) : SV_Target
         ranLastFrame = ranThisFrame;
         ranThisFrame = false;
         lightingSeen = transparentSeen = done = checkDrawn = false;
+        Dump.ReadbackIfPending(ctx);
         Sun.OnPresent();
         if (!Ready) return;
         if (!Settings.Enabled) Status = "Off.";

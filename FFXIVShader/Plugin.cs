@@ -43,7 +43,7 @@ public sealed class Plugin : IDalamudPlugin
         TestEffect = new TestEffect();
         ToneMap = new ToneMapEffect(Configuration.Tone, Path.Combine(PluginInterface.GetPluginConfigDirectory(), "captures")) { Enabled = Configuration.ToneEnabled };
         Ao = new AoEffect(Configuration.Ao);
-        Volumetric = new VolumetricEffect(Configuration.Volumetric);
+        Volumetric = new VolumetricEffect(Configuration.Volumetric, Path.Combine(PluginInterface.GetPluginConfigDirectory(), "captures"));
         unsafe
         {
             Recorder.BeforeSetTarget = cmd =>
