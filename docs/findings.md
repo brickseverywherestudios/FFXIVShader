@@ -22,6 +22,19 @@ of the pass order, still to verify by looking at the texture contents.
 | #354-361 | More drawing into `ToneAdjustSource`, some with `DepthStencil` (in-world overlays?) | inferred |
 | #362 | `SwapChain.BackBuffer` bound: copy of the scene, then the **game UI** | confirmed target |
 
+## DX12 ray tracing next to the game (verified in game, 2026-12-15)
+
+`Dx12Bridge` creates a DX12 device on the game's own adapter (matched by DXGI adapter LUID); the
+RTX 5070 Ti reports ray tracing tier 1.2. Textures are created in DX12 (shared,
+simultaneous-access) and opened in DX11; one shared fence and one increasing counter order the
+work, with all waits on the GPU. Shaders for DX12 are DXIL (SM 6.5, inline `RayQuery`), compiled at
+build time by DXC from NuGet and embedded in the plugin.
+
+`RayTestEffect` traced a cube placed in world space, with rays stopped at the game's per-pixel
+distance. In game: it stayed fixed in the world from all angles, sat correctly on the scenery,
+and was hidden by the player character and props. This verifies the bridge, the fence ordering,
+the camera ray maths (view -> world via the inverted view matrix) and depth occlusion.
+
 ## Sun direction and shadow cascades (2026-12-14)
 
 Source: two daytime captures from the same spot with the camera turned ~90°

@@ -10,10 +10,38 @@
     <RepoUrl>https://github.com/brickseverywherestudios/FFXIVShader</RepoUrl>
     <Tags>graphics;shader;experimental</Tags>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- The Dalamud SDK targets "windows7.0", so the analyzer flags every DX12 call (Windows 10 21H1+).
+         FFXIV/Dalamud require Windows 10+ anyway, and the DX12 classes are marked [SupportedOSPlatform]. -->
+    <NoWarn>$(NoWarn);CA1416</NoWarn>
   </PropertyGroup>
 
   <ItemGroup>
     <!-- D3D11 bindings. Shipped with Dalamud, so not copied to our output. -->
     <Reference Include="TerraFX.Interop.Windows" Private="false" />
   </ItemGroup>
+
+  <!-- DX12 ray-tracing shaders are DXIL (Shader Model 6.5), which Windows' built-in compiler can't produce.
+       DXC from NuGet compiles them at build time; the bytecode is embedded in the plugin. Nothing from
+       the package ships with the plugin. -->
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Direct3D.DXC" Version="1.8.2505.32" GeneratePathProperty="true" ExcludeAssets="all" PrivateAssets="all" />
+  </ItemGroup>
+
+  <!-- Compile Shaders/*.hlsl (compute, cs_6_5, entry "main") with DXC and embed the bytecode as "<name>.cso". -->
+  <ItemGroup>
+    <DxilShader Include="Shaders\*.hlsl" />
+    <None Remove="Shaders\*.hlsl" />
+  </ItemGroup>
+  <Target Name="CompileDxilShaders" BeforeTargets="BeforeBuild" Inputs="@(DxilShader)" Outputs="@(DxilShader->'$(IntermediateOutputPath)shaders\%(Filename).cso')">
+    <PropertyGroup>
+      <DxcExe>$(PkgMicrosoft_Direct3D_DXC)\build\native\bin\x64\dxc.exe</DxcExe>
+    </PropertyGroup>
+    <MakeDir Directories="$(IntermediateOutputPath)shaders" />
+    <Exec Command="&quot;$(DxcExe)&quot; -nologo -T cs_6_5 -E main -O3 -Fo &quot;$(IntermediateOutputPath)shaders\%(DxilShader.Filename).cso&quot; &quot;%(DxilShader.FullPath)&quot;" />
+  </Target>
+  <Target Name="EmbedDxilShaders" AfterTargets="CompileDxilShaders" BeforeTargets="PrepareForBuild">
+    <ItemGroup>
+      <EmbeddedResource Include="@(DxilShader->'$(IntermediateOutputPath)shaders\%(Filename).cso')" LogicalName="%(Filename).cso" />
+    </ItemGroup>
+  </Target>
 </Project>

@@ -26,6 +26,7 @@ public sealed class Plugin : IDalamudPlugin
     public ToneMapEffect ToneMap { get; }
     public AoEffect Ao { get; }
     public VolumetricEffect Volumetric { get; }
+    public RayTestEffect RayTest { get; }
 
     private readonly WindowSystem windowSystem = new("FFXIVShader");
     private readonly DebugWindow debugWindow;
@@ -43,12 +44,14 @@ public sealed class Plugin : IDalamudPlugin
         TestEffect = new TestEffect();
         ToneMap = new ToneMapEffect(Configuration.Tone, Path.Combine(PluginInterface.GetPluginConfigDirectory(), "captures")) { Enabled = Configuration.ToneEnabled };
         Ao = new AoEffect(Configuration.Ao);
+        RayTest = new RayTestEffect();
         Volumetric = new VolumetricEffect(Configuration.Volumetric, Path.Combine(PluginInterface.GetPluginConfigDirectory(), "captures"));
         unsafe
         {
             Recorder.BeforeSetTarget = cmd =>
             {
                 Volumetric.OnSetTarget(cmd);
+                RayTest.OnSetTarget(cmd);
                 Ao.OnSetTarget(cmd);
                 ToneMap.OnSetTarget(cmd);
                 TestEffect.OnSetTarget(cmd);
@@ -57,6 +60,7 @@ public sealed class Plugin : IDalamudPlugin
         Recorder.BeforePresent = () =>
         {
             Volumetric.OnPresent();
+            RayTest.OnPresent();
             Ao.OnPresent();
             ToneMap.OnPresent();
             TestEffect.OnPresent();
@@ -104,6 +108,7 @@ public sealed class Plugin : IDalamudPlugin
         ToneMap.Dispose();
         Ao.Dispose();
         Volumetric.Dispose();
+        RayTest.Dispose();
     }
 
     private void OnCommand(string command, string args)

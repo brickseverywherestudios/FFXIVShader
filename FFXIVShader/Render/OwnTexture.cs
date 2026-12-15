@@ -19,6 +19,27 @@ public sealed unsafe class OwnTexture : IDisposable
 
     public OwnTexture(DXGI_FORMAT format) => this.format = format;
 
+    /// <summary>Views (RTV if allowed, SRV) onto an existing texture, e.g. one shared with DX12. Null on failure.</summary>
+    public static OwnTexture? Wrap(ID3D11Device* device, ID3D11Texture2D* existing)
+    {
+        D3D11_TEXTURE2D_DESC desc;
+        existing->GetDesc(&desc);
+        var w = new OwnTexture(desc.Format);
+        ID3D11ShaderResourceView* s;
+        if (device->CreateShaderResourceView((ID3D11Resource*)existing, null, &s).FAILED) return null;
+        w.Srv = s;
+        if ((desc.BindFlags & (uint)D3D11_BIND_RENDER_TARGET) != 0)
+        {
+            ID3D11RenderTargetView* r;
+            if (device->CreateRenderTargetView((ID3D11Resource*)existing, null, &r).SUCCEEDED) w.Rtv = r;
+        }
+        existing->AddRef();
+        w.tex = existing;
+        w.Width = desc.Width;
+        w.Height = desc.Height;
+        return w;
+    }
+
     /// <summary>(Re)create at the given size if needed. Returns false on failure.</summary>
     public bool Ensure(ID3D11Device* device, uint width, uint height)
     {

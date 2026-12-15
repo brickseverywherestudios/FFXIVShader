@@ -40,6 +40,8 @@ public sealed class DebugWindow : Window
                     if (tab.Success) DrawOverview();
                 using (var tab = ImRaii.TabItem("Effects"))
                     if (tab.Success) DrawEffects();
+                using (var tab = ImRaii.TabItem("DX12 ray tracing"))
+                    if (tab.Success) DrawRayTracing();
                 using (var tab = ImRaii.TabItem("Texture viewer"))
                 {
                     if (tab.Success)
@@ -343,6 +345,21 @@ public sealed class DebugWindow : Window
     private static void SaveWhenDone(Configuration cfg)
     {
         if (ImGui.IsItemDeactivatedAfterEdit()) cfg.Save();
+    }
+
+    private void DrawRayTracing()
+    {
+        var rt = plugin.RayTest;
+        ImGui.TextColored(new Vector4(1f, 0.85f, 0.5f, 1f), "DX12 ray tracing test");
+        ImGui.TextWrapped("A second graphics device (DX12) runs next to the game's DX11 one on the same GPU and ray-traces " +
+                          "a test cube placed in the world. The game's own depth hides it behind real scenery.");
+        ImGui.Spacing();
+        var enabled = rt.Enabled;
+        if (ImGui.Checkbox("Enable ray tracing test", ref enabled)) rt.Enabled = enabled;
+        ImGui.SameLine();
+        if (ImGui.Button("Place cube 6 m in front of the camera")) rt.PlaceRequested = true;
+        ImGui.TextWrapped($"DX12 device: {rt.BridgeInfo}");
+        ImGui.TextWrapped($"Status: {rt.Status}");
     }
 
     private void DrawEffects()

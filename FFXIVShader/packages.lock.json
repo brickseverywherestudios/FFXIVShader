@@ -13,6 +13,12 @@
         "requested": "[1.2.39, )",
         "resolved": "1.2.39",
         "contentHash": "fcFN01tDTIQqDuTwr1jUQK/geofiwjG5DycJQOnC72i1SsLAk1ELe+apBOuZ11UMQG8YKFZG1FgvjZPbqHyatg=="
+      },
+      "Microsoft.Direct3D.DXC": {
+        "type": "Direct",
+        "requested": "[1.8.2505.32, )",
+        "resolved": "1.8.2505.32",
+        "contentHash": "gz+av+wF4r3qMVbSZVtM8cC0yft/kZEJHqzc/wKciGCim/jRhPO7KYabAwIffBXfxZqfCQZ1iY7LTxrk0UUtTQ=="
       }
     }
   }

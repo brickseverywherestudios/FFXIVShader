@@ -482,6 +482,9 @@ float4 PSMain(VsOut i) : SV_Target
 
         // 1. Copy the HDR scene and build the bloom pyramid from it.
         ctx->CopyResource((ID3D11Resource*)sceneCopy.Texture, (ID3D11Resource*)scene->D3D11Texture2D);
+        Span<nint> inputs = stackalloc nint[3];
+        inputs[0] = depthSrv;
+        inputs[1] = atlas;
         for (var i = 0; i < BloomLevels; i++)
         {
             var src = i == 0 ? sceneCopy : bloom[i - 1];
@@ -489,7 +492,7 @@ float4 PSMain(VsOut i) : SV_Target
             p.TexelX = 1f / src.Width;
             p.TexelY = 1f / src.Height;
             p.FirstLevel = i == 0 ? 1 : 0;
-            Span<nint> inputs = stackalloc nint[] { depthSrv, atlas, (nint)src.Srv };
+            inputs[2] = (nint)src.Srv;
             var pass = i == 0 ? downFirstPass : downPass;
             if (!pass.Draw(bloom[i], inputs, &p)) { Status = "Bloom down: " + pass.Error; return; }
         }
@@ -499,7 +502,7 @@ float4 PSMain(VsOut i) : SV_Target
             var p = MakeParams(w, h);
             p.TexelX = 1f / src.Width;
             p.TexelY = 1f / src.Height;
-            Span<nint> inputs = stackalloc nint[] { depthSrv, atlas, (nint)src.Srv };
+            inputs[2] = (nint)src.Srv;
             if (!upPass.Draw(bloom[i], inputs, &p)) { Status = "Bloom up: " + upPass.Error; return; }
         }
 
