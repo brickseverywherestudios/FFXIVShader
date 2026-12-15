@@ -25,7 +25,19 @@ void main(uint2 id : SV_DispatchThreadID)
     if (!IsSurface(dist)) { RawGi[id] = float4(0, 0, 0, 1); return; }
 
     float3 n = normalize(Normals[id].rgb * 2 - 1);
-    float3 pos = InvView3.xyz + ViewRayWorld((id + 0.5) / float2(Width, Height)) * dist;
+    float3 viewDir = ViewRayWorld((id + 0.5) / float2(Width, Height));
+    float3 pos = InvView3.xyz + viewDir * dist;
+
+    // A character pixel: its bounce ray must not hit our (slightly different) copy of the character
+    // itself. Also sample the character's colours (every 4th pixel) for off-screen hits.
+    uint mask = 0xFF;
+    uint mesh;
+    if ((Flags & FlagCharacter) != 0 && CharacterPixel(InvView3.xyz, viewDir, dist, mesh))
+    {
+        mask = MaskWorld;
+        if ((id.x % 4) == 0 && (id.y % 4) == 0) LearnCharacterColour(mesh, Albedo[id].rgb);
+    }
+    else if (GameDistance[id] < 0) mask = MaskWorld;
 
     uint seed = Hash(id.x * 1973 + id.y * 9277 + Frame * 26699);
     float3 dir = CosineSample(n, Rand(seed), Rand(seed));
@@ -36,7 +48,7 @@ void main(uint2 id : SV_DispatchThreadID)
     ray.TMin = 0.02;
     ray.TMax = MaxDistance;
     RayQuery<RAY_FLAG_NONE> q;
-    q.TraceRayInline(World, RAY_FLAG_NONE, 0xFF, ray);
+    q.TraceRayInline(World, RAY_FLAG_NONE, mask, ray);
     TRACE_WITH_CUTOUTS(q)
 
     float3 sky = SkyColour();

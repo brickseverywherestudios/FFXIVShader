@@ -257,6 +257,8 @@ float4 PSMain(VsOut i) : SV_Target
         };
         var list = bridge.Begin();
         var slot = bridge.CurrentSlot;
+        var tlasAddress = rt.PrepareFrame(list); // world + posed character (once per frame)
+        if (rt.CharacterInScene) p.Flags |= 8;
         var lightArr = lights.Lights;
         p.LightCount = (uint)Math.Min(lightArr.Length, LightCapture.MaxLights);
         fixed (LightCapture.GpuLight* src = lightArr)
@@ -267,11 +269,15 @@ float4 PSMain(VsOut i) : SV_Target
         var heaps = stackalloc ID3D12DescriptorHeap*[1] { heap };
         list->SetDescriptorHeaps(1, heaps);
         list->SetComputeRootConstantBufferView(0, paramsRing->GetGPUVirtualAddress() + (ulong)(slot * ParamsSlotSize));
-        list->SetComputeRootShaderResourceView(2, world.Tlas->GetGPUVirtualAddress());
+        list->SetComputeRootShaderResourceView(2, tlasAddress);
         list->SetComputeRootDescriptorTable(3, heap->GetGPUDescriptorHandleForHeapStart());
         for (var i = 0; i < 6; i++) list->SetComputeRootShaderResourceView((uint)(4 + i), world.PoolAddresses[i]);
         list->SetComputeRootShaderResourceView(10, lightsRing->GetGPUVirtualAddress() + (ulong)(slot * LightsSlotSize));
         list->SetComputeRootUnorderedAccessView(11, stats->GetGPUVirtualAddress());
+        Span<ulong> chr = stackalloc ulong[4];
+        rt.GetCharacterAddresses(chr);
+        for (var i = 0; i < 3; i++) list->SetComputeRootShaderResourceView((uint)(12 + i), chr[i]);
+        list->SetComputeRootUnorderedAccessView(15, chr[3]);
 
         var groupsX = (w + 7) / 8;
         var groupsY = (h + 7) / 8;
@@ -312,7 +318,7 @@ float4 PSMain(VsOut i) : SV_Target
         historyValid = true;
         historyWorld = world;
         frame++;
-        Status = $"Running ({world.InstanceCount} instances, {p.LightCount} local lights{(valid ? "" : ", history reset")}).";
+        Status = $"Running ({world.InstanceCount} instances, {p.LightCount} local lights{(rt.CharacterInScene ? ", with your character" : "")}{(valid ? "" : ", history reset")}).";
     }
 
     private static DXGI_FORMAT Format(GameTexture* tex)

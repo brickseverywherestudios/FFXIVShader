@@ -45,6 +45,42 @@ public class VolumetricSettings
     /// <summary>Bloom spread (upsampling filter radius).</summary>
     public float BloomRadius = 1.0f;
 
+    // --- Sky ---
+    /// <summary>Replace the game's daytime sky with a physical sky (matched to the game's brightness).</summary>
+    public bool SkyEnabled = true;
+    /// <summary>0 = the game's sky, 1 = ours.</summary>
+    public float SkyMix = 0.85f;
+    public float SunDisk = 1.0f;
+
+    // --- Volumetric clouds ---
+    public bool CloudsEnabled = true;
+    /// <summary>How much of the sky is covered (0 = clear, 1 = overcast).</summary>
+    public float CloudCoverage = 0.5f;
+    /// <summary>Thickness (extinction per world unit) inside a cloud.</summary>
+    public float CloudDensity = 0.03f;
+    /// <summary>Cloud base, in world units above the camera.</summary>
+    public float CloudBottom = 350f;
+    public float CloudThickness = 600f;
+    /// <summary>Size of the cloud pattern (world units per noise tile): larger = bigger clouds.</summary>
+    public float CloudScale = 2600f;
+    public float CloudSunLight = 1.0f;
+    public float CloudAmbient = 0.9f;
+    /// <summary>Distance over which clouds fade into the sky towards the horizon.</summary>
+    public float CloudFade = 14000f;
+    public float WindSpeed = 12f;
+    /// <summary>Wind direction in degrees.</summary>
+    public float WindDirection = 35f;
+    /// <summary>How dark cloud shadows on the ground are (0 = none).</summary>
+    public float CloudShadow = 0.55f;
+    /// <summary>Brightness of the sunlit haze (god rays through gaps in the clouds).</summary>
+    public float SunRays = 1.0f;
+    /// <summary>How hazy the air below the clouds is (extinction per world unit near the camera; 0 = off).</summary>
+    public float RayHaze = 0.00012f;
+    /// <summary>How quickly that haze thins with height (world units per e-fold).</summary>
+    public float RayHazeHeight = 900f;
+    /// <summary>Quality: samples per ray through the cloud layer (half resolution).</summary>
+    public int CloudSteps = 64;
+
     // --- Shadow lookup ---
     public float ShadowBias = 0.0005f;
     // FlipSliceV / CompareGreater: obsolete (the mapping is now decoded from the game shader), kept so old configs load.

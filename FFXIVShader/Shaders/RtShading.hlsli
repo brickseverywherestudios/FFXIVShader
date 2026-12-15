@@ -9,6 +9,45 @@
 
 static const float SkyDistance = 1e5;
 
+RWByteAddressBuffer CharColours : register(u11);   // learned character colours (Shaders/CharResolve.hlsl)
+
+// Our posed character at this game pixel? Traces the camera ray against the character only and checks
+// that it lands where the game drew the pixel. Robust where the gBuffers[3] mask isn't.
+bool CharacterPixel(float3 camPos, float3 dir, float dist, out uint mesh)
+{
+    mesh = 0;
+    RayDesc r;
+    r.Origin = camPos;
+    r.Direction = dir;
+    r.TMin = max(dist * 0.9 - 0.3, 0.02);
+    r.TMax = dist * 1.1 + 0.3;
+    RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
+    q.TraceRayInline(World, RAY_FLAG_NONE, MaskCharacter, r);
+    while (q.Proceed()) { }
+    if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
+    if (abs(q.CommittedRayT() - dist) > 0.03 * dist + 0.08) return false;
+    mesh = q.CommittedGeometryIndex();
+    return true;
+}
+
+// Add one sample of the game's surface colour (gBuffers[2], sRGB-encoded) to a character mesh.
+void LearnCharacterColour(uint mesh, float3 albedoSrgb)
+{
+    if (mesh >= 256) return;
+    uint3 v = (uint3)(saturate(pow(albedoSrgb, 2.2)) * 255 + 0.5);
+    uint o = mesh * 32, unused;
+    CharColours.InterlockedAdd(o, v.r, unused);
+    CharColours.InterlockedAdd(o + 4, v.g, unused);
+    CharColours.InterlockedAdd(o + 8, v.b, unused);
+    CharColours.InterlockedAdd(o + 12, 1, unused);
+}
+
+float3 CharacterColour(uint mesh)
+{
+    float4 c = asfloat(CharColours.Load4(min(mesh, 255) * 32 + 16));
+    return c.w > 0 ? c.rgb : float3(0.3, 0.3, 0.3);   // until learned: neutral grey
+}
+
 float3 ViewRayWorld(float2 uv)
 {
     float2 ndc = float2(uv.x * 2 - 1, 1 - uv.y * 2);
@@ -70,7 +109,9 @@ float3 ShadeTraced(RayQuery<RAY_FLAG_NONE> q, float3 hit, float3 rayDir, float3 
     TriangleData td = FetchTriangle(tr);
     float3 albedo = pow(SampleMaterial(td.Material, td.Uv).rgb, 2.2);   // texture is sRGB-encoded
     float3 emissive = 0;
-    if (td.Material >= 0)
+    int charMesh = CharacterMesh(td.Material);
+    if (charMesh >= 0) albedo = CharacterColour(charMesh);
+    else if (td.Material >= 0)
     {
         MaterialGpu m = Materials[td.Material];
         albedo *= m.Diffuse;

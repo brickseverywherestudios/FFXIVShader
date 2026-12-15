@@ -49,7 +49,7 @@ public sealed unsafe class ReflectionEffect : IDisposable
     private const int ParamsSlotSize = 256;
     private static readonly int LightsSlotSize = LightCapture.MaxLights * sizeof(LightCapture.GpuLight);
     private ID3D12DescriptorHeap* heap;
-    private Dx12Bridge.SharedTexture? distanceTex, normalsTex, sceneTex, sunTex, outputTex;
+    private Dx12Bridge.SharedTexture? distanceTex, normalsTex, sceneTex, sunTex, outputTex, albedoTex;
     private readonly FullscreenPass sunPass;
     private readonly SunShadow sun;
     private bool broken, lightingSeen, transparentSeen, done;
@@ -186,11 +186,13 @@ float4 PSMain(VsOut i) : SV_Target { return Reflection.SampleLevel(PointSamp, i.
         var depth = rtm->DepthStencil;
         var scene = RenderInfo.TextureAt(rtm, Unk68Offset);
         var normals = rtm->GBuffers[4].Value;
-        if (cam == null || depth == null || scene == null || normals == null ||
-            scene->D3D11Texture2D == null || normals->D3D11Texture2D == null) { Status = "Skipped: a required texture is missing."; return; }
+        var albedo = rtm->GBuffers[2].Value;
+        if (cam == null || depth == null || scene == null || normals == null || albedo == null ||
+            scene->D3D11Texture2D == null || normals->D3D11Texture2D == null || albedo->D3D11Texture2D == null)
+        { Status = "Skipped: a required texture is missing."; return; }
         var w = scene->ActualWidth;
         var h = scene->ActualHeight;
-        EnsureTextures(bridge, w, h, Format(normals), Format(scene));
+        EnsureTextures(bridge, w, h, Format(normals), Format(scene), Format(albedo));
 
         // Camera matrices: view (world -> view) and its inverse, row-vector convention.
         var v = (Matrix4x4)cam->ViewMatrix;
@@ -203,6 +205,7 @@ float4 PSMain(VsOut i) : SV_Target { return Reflection.SampleLevel(PointSamp, i.
         if (!distancePass.Draw(distanceTex!.View11, distIn, &dp)) { Status = "Distance pass: " + distancePass.Error; return; }
         CopyInto(normalsTex!, normals);
         CopyInto(sceneTex!, scene);
+        CopyInto(albedoTex!, albedo);
         Span<nint> sunCbs = stackalloc nint[6];
         var sp = new SunParams
         {
@@ -239,6 +242,8 @@ float4 PSMain(VsOut i) : SV_Target { return Reflection.SampleLevel(PointSamp, i.
         };
         var list = bridge.Begin();
         var slot = bridge.CurrentSlot; // its previous GPU work is finished: safe to overwrite this slot
+        var tlasAddress = rt.PrepareFrame(list); // world + posed character (once per frame)
+        if (rt.CharacterInScene) p.Flags |= 8;
 
         var lights = Lights.Lights;
         p.LightCount = (uint)Math.Min(lights.Length, LightCapture.MaxLights);
@@ -250,11 +255,15 @@ float4 PSMain(VsOut i) : SV_Target { return Reflection.SampleLevel(PointSamp, i.
         var heaps = stackalloc ID3D12DescriptorHeap*[1] { heap };
         list->SetDescriptorHeaps(1, heaps);
         list->SetComputeRootConstantBufferView(0, paramsRing->GetGPUVirtualAddress() + (ulong)(slot * ParamsSlotSize));
-        list->SetComputeRootShaderResourceView(1, rt.World.Tlas->GetGPUVirtualAddress());
+        list->SetComputeRootShaderResourceView(1, tlasAddress);
         list->SetComputeRootDescriptorTable(2, heap->GetGPUDescriptorHandleForHeapStart());
         for (var i = 0; i < 6; i++) list->SetComputeRootShaderResourceView((uint)(3 + i), rt.World.PoolAddresses[i]);
         list->SetComputeRootShaderResourceView(9, lightsRing->GetGPUVirtualAddress() + (ulong)(slot * LightsSlotSize));
         list->SetComputeRootUnorderedAccessView(10, stats->GetGPUVirtualAddress());
+        Span<ulong> chr = stackalloc ulong[4];
+        rt.GetCharacterAddresses(chr);
+        for (var i = 0; i < 3; i++) list->SetComputeRootShaderResourceView((uint)(11 + i), chr[i]);
+        list->SetComputeRootUnorderedAccessView(14, chr[3]);
 
         // Brightness match: turn last frame's sums into this frame's scale, then trace.
         list->SetPipelineState(resolvePipeline);
@@ -271,7 +280,7 @@ float4 PSMain(VsOut i) : SV_Target { return Reflection.SampleLevel(PointSamp, i.
         Span<nint> compIn = stackalloc nint[] { (nint)outputTex!.View11.Srv };
         var unused = Vector4.Zero;
         if (!compositePass.Draw(scene, compIn, &unused)) { Status = "Composite pass: " + compositePass.Error; return; }
-        Status = $"Running ({rt.World.InstanceCount} instances, {p.LightCount} local lights).";
+        Status = $"Running ({rt.World.InstanceCount} instances, {p.LightCount} local lights{(rt.CharacterInScene ? ", with your character" : "")}).";
     }
 
     private static DXGI_FORMAT Format(GameTexture* tex)
@@ -342,19 +351,20 @@ float4 PSMain(VsOut i) : SV_Target { return Reflection.SampleLevel(PointSamp, i.
             D3D12_RESOURCE_FLAGS.D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATES.D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         var heapDesc = new D3D12_DESCRIPTOR_HEAP_DESC
         {
-            Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors = 5, Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors = 6, Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
         };
         ID3D12DescriptorHeap* hp;
         Check(device->CreateDescriptorHeap(&heapDesc, __uuidof<ID3D12DescriptorHeap>(), (void**)&hp), "CreateDescriptorHeap(reflect)");
         heap = hp;
     }
 
-    private void EnsureTextures(Dx12Bridge bridge, uint w, uint h, DXGI_FORMAT normalsFormat, DXGI_FORMAT sceneFormat)
+    private void EnsureTextures(Dx12Bridge bridge, uint w, uint h, DXGI_FORMAT normalsFormat, DXGI_FORMAT sceneFormat, DXGI_FORMAT albedoFormat)
     {
         if (outputTex != null && outputTex.Width == w && outputTex.Height == h &&
-            normalsTex!.Format == normalsFormat && sceneTex!.Format == sceneFormat) return;
+            normalsTex!.Format == normalsFormat && sceneTex!.Format == sceneFormat && albedoTex!.Format == albedoFormat) return;
         bridge.WaitIdle();
-        foreach (var t in new[] { distanceTex, normalsTex, sceneTex, sunTex, outputTex }) t?.Dispose();
+        foreach (var t in new[] { distanceTex, normalsTex, sceneTex, sunTex, outputTex, albedoTex }) t?.Dispose();
+        albedoTex = bridge.CreateSharedTexture(w, h, albedoFormat, dx12Writes: false);
         distanceTex = bridge.CreateSharedTexture(w, h, DXGI_FORMAT_R32_FLOAT, dx12Writes: false);
         sunTex = bridge.CreateSharedTexture(1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, dx12Writes: false); // DX12-created RGBA32F fails to open in DX11 (0x80070057), tested
         normalsTex = bridge.CreateSharedTexture(w, h, normalsFormat, dx12Writes: false);
@@ -377,6 +387,14 @@ float4 PSMain(VsOut i) : SV_Target { return Reflection.SampleLevel(PointSamp, i.
         }
         var uav = new D3D12_UNORDERED_ACCESS_VIEW_DESC { Format = DXGI_FORMAT_R16G16B16A16_FLOAT, ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D };
         device->CreateUnorderedAccessView(outputTex.Resource12, null, &uav, cpu);
+        cpu.ptr += step;
+        var albedoSrv = new D3D12_SHADER_RESOURCE_VIEW_DESC
+        {
+            Format = albedoTex.Format, ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping = 0x1688,
+        };
+        albedoSrv.Texture2D.MipLevels = 1;
+        device->CreateShaderResourceView(albedoTex.Resource12, &albedoSrv, cpu); // t12, after the UAV in the table
     }
 
     private static void Check(TerraFX.Interop.Windows.HRESULT hr, string what)
@@ -387,7 +405,7 @@ float4 PSMain(VsOut i) : SV_Target { return Reflection.SampleLevel(PointSamp, i.
     public void Dispose()
     {
         rt.Bridge?.WaitIdle();
-        foreach (var t in new[] { distanceTex, normalsTex, sceneTex, sunTex, outputTex }) t?.Dispose();
+        foreach (var t in new[] { distanceTex, normalsTex, sceneTex, sunTex, outputTex, albedoTex }) t?.Dispose();
         sunPass.Dispose();
         D3DUtil.Release(ref heap);
         D3DUtil.Release(ref pipeline);

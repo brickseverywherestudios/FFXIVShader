@@ -32,6 +32,8 @@ public sealed class Plugin : IDalamudPlugin
     public RayTestEffect RayTest { get; }
     public ReflectionEffect Reflection { get; }
     public GiEffect Gi { get; }
+    public CharacterDump CharacterDump { get; }
+    public SkyDump SkyDump { get; }
 
     private readonly WindowSystem windowSystem = new("FFXIVShader");
     private readonly DebugWindow debugWindow;
@@ -49,14 +51,17 @@ public sealed class Plugin : IDalamudPlugin
         TestEffect = new TestEffect();
         ToneMap = new ToneMapEffect(Configuration.Tone, Path.Combine(PluginInterface.GetPluginConfigDirectory(), "captures")) { Enabled = Configuration.ToneEnabled };
         Ao = new AoEffect(Configuration.Ao);
-        RayTest = new RayTestEffect();
+        RayTest = new RayTestEffect { IncludeCharacter = Configuration.RtCharacter };
         Volumetric = new VolumetricEffect(Configuration.Volumetric, Path.Combine(PluginInterface.GetPluginConfigDirectory(), "captures"));
         Reflection = new ReflectionEffect(Configuration.Reflections, RayTest, Volumetric.Sun);
+        CharacterDump = new CharacterDump(Path.Combine(PluginInterface.GetPluginConfigDirectory(), "captures"));
+        SkyDump = new SkyDump(Path.Combine(PluginInterface.GetPluginConfigDirectory(), "captures"));
         Gi = new GiEffect(Configuration.Gi, RayTest, Volumetric.Sun, Reflection.Lights);
         unsafe
         {
             Recorder.BeforeSetTarget = cmd =>
             {
+                CharacterDump.OnSetTarget(cmd);
                 Gi.OnSetTarget(cmd);           // first: reflections then see the GI-lit scene
                 Reflection.OnSetTarget(cmd);   // before the atmosphere: the haze also covers reflections
                 Volumetric.OnSetTarget(cmd);
@@ -68,6 +73,7 @@ public sealed class Plugin : IDalamudPlugin
         }
         Recorder.BeforePresent = () =>
         {
+            CharacterDump.OnPresent();
             Gi.OnPresent();
             Reflection.OnPresent();
             Volumetric.OnPresent();
@@ -128,6 +134,8 @@ public sealed class Plugin : IDalamudPlugin
 
     private void OnFrameworkUpdate(IFramework framework)
     {
+        CharacterDump.OnFrameworkUpdate();
+        SkyDump.OnFrameworkUpdate();
         Reflection.OnFrameworkUpdate(ClientState.TerritoryType, Configuration.Reflections.Enabled || Configuration.Gi.Enabled);
         RayTest.Capture.OnFrameworkUpdate();
     }

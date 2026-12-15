@@ -20,5 +20,8 @@ public class Configuration : IPluginConfiguration
     public ReflectionSettings Reflections { get; set; } = new();
     public GiSettings Gi { get; set; } = new();
 
+    /// <summary>Put your own character (posed live) into the ray-traced scene: reflections and GI.</summary>
+    public bool RtCharacter { get; set; } = true;
+
     public void Save() => Plugin.PluginInterface.SavePluginConfig(this);
 }

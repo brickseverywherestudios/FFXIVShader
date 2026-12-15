@@ -2,15 +2,18 @@
 //   b0  Params (per frame)      b1  Pass constants (per dispatch)
 //   t0  world TLAS              t1..t4 distance, normals, scene, sun   t12 albedo (gBuffers[2])
 //   t5..t10 world pools         t11 local lights                       u10 brightness-match stats
+//   t13..t15 character geometry u11 learned character colours
 //   u0 raw GI   u1/u2 history (ping-pong)   u3/u4 history info   u5/u6 filter ping-pong   u7 output (shared)
 
 #define RS "CBV(b0), RootConstants(num32BitConstants=4, b1), SRV(t0), " \
            "DescriptorTable(SRV(t1, numDescriptors=4), SRV(t12), UAV(u0, numDescriptors=8)), " \
-           "SRV(t5), SRV(t6), SRV(t7), SRV(t8), SRV(t9), SRV(t10), SRV(t11), UAV(u10)"
+           "SRV(t5), SRV(t6), SRV(t7), SRV(t8), SRV(t9), SRV(t10), SRV(t11), UAV(u10), " \
+           "SRV(t13), SRV(t14), SRV(t15), UAV(u11)"
 
 #include "RtCommon.hlsli"
 
 static const uint FlagAutoMatch = 2;
+static const uint FlagCharacter = 8;   // the character is in the scene
 
 cbuffer Params : register(b0)
 {

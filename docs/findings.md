@@ -35,6 +35,42 @@ distance. In game: it stayed fixed in the world from all angles, sat correctly o
 and was hidden by the player character and props. This verifies the bridge, the fence ordering,
 the camera ray maths (view -> world via the inverted view matrix) and depth occlusion.
 
+## Characters: models and skinning (in progress, 2026-12-15)
+
+- Local player: `Control.Instance()->LocalPlayer` -> `GameObject.DrawObject` -> `CharacterBase`. Each slot
+  `Models[i]` (`Render.Model`) has the resolved `.mdl` (`ModelResourceHandle`), materials with resolved
+  `.mtrl` and textures. `Render.Model.BoneList/BoneCount` is not usable (garbage); match bones by name.
+- Skeleton: `CharacterBase.Skeleton` -> `PartialSkeletons[i].HavokPoses[0]` (`hkaPose`: LocalPose, ModelPose,
+  ModelInSync) -> `hkaSkeleton` (bone names, ParentIndices, ReferencePose = rest pose, local space).
+  Body = partial 0 (106 bones); face (80) and hair physics (2) attach at body bone 46 (`j_kao`).
+- **Dawntrail character models are .mdl version 6, which the Lumina bundled with Dalamud can't parse**
+  (v6 model header adds NeckMorphCount/BoneTableArrayCountTotal; bone tables become offset+count).
+  `Render/CharacterModel.cs` is our own minimal reader (layout cross-checked with Penumbra.GameData).
+- Verified offline against the game's silhouette: skin matrix = inverse(rest model pose) * live model pose
+  (rest model pose = ReferencePose chained through parents; live = ModelPose or LocalPose chained, same
+  result); no extra re-basing of partial skeletons needed; world = Skeleton.Transform (scale*rotation*
+  translation).
+- **Racial deformation is required for gear.** Equipment is usually authored for another race (path code
+  c0101 / c0201, ...) and reshaped at runtime with `chara/xls/boneDeformer/human.pbd`: a tree of races,
+  each node holding per-bone 3x4 matrices (row-major, `out = M * (x,y,z,1)`) that convert from its parent
+  race. To go from the model's race to the character's, walk from the target up the parent links to the
+  source and apply those deformers in source->target order; per vertex, blend each deformer's bone matrices
+  by the skin weights; a bone missing from a deformer uses its nearest skeleton ancestor's matrix.
+  Format and walk as in Meddle's PbdFile (open source). Without it gloves were 22% on the silhouette;
+  with it 93%. Whole character on an idle dump: 89% -> 96% of vertices on the silhouette.
+- Pose timing: the game-thread snapshot (start of framework update) and the render-thread snapshot (back
+  buffer switch) differ slightly but score the same against the drawn frame, so the live version reads
+  the pose on the render thread. Remaining few-% error is fast-moving limbs.
+- `gBuffers[3]` black is NOT a reliable character mask everywhere: in a different area the dump showed a
+  few hundred black pixels for a character 4.5 m away. Depth agreement is the robust check.
+
+- Live version (built, not yet verified in game): `Render/CharacterScene.cs` loads the worn models when
+  the model handles change (worker thread), skins on the CPU every frame into an upload ring (world space)
+  and rebuilds the character BLAS; `RayTestEffect.PrepareFrame` rebuilds a TLAS of world + character once
+  per frame for reflections, GI and the depth check. Character hits are shaded with a per-mesh colour
+  learned from gBuffers[2] where a camera ray hits our character where the game drew it
+  (`Shaders/CharResolve.hlsl`); the same ray replaces the gBuffers[3] mask for "this pixel is the character".
+
 ## Ray-traced global illumination (verified in game, 2026-12-15)
 
 `GiEffect` + `Shaders/Gi*.hlsl`: one cosine-weighted bounce ray per pixel against the world copy
@@ -190,3 +226,19 @@ skipped, and nameplates/chat/windows drew cleanly on top. This confirms:
 
 - `DoClearCommand` never fired during the capture: the game clears some other way. Harmless.
 - The pass count and some targets will differ indoors, in cutscenes, in gpose and with DLSS on.
+
+## The visible sun / moon direction (found 2026-12-15)
+
+- The shadow light (cascade constants, row 1 of the sun data) is NOT where the sun/moon is drawn: the
+  game keeps it far off (about 30 degrees higher at sunset). Sky effects centred on it showed a glowing
+  ball beside the real sun.
+- Finding the sun disk on screen (brightest sky pixel) was unreliable: at night it latched onto spots
+  beside the moon and onto our own glow (feedback). Kept in code, off.
+- First attempt was wrong: the "moon" in the first dumps was OUR sun disk (drawn at the shadow light), so
+  the search found **EnvManager + 0x4F0 = the shadow light** (direction light travels; matches our disk
+  to 8 px). Lesson: get the ground truth from a screenshot where the real moon is clearly visible.
+- **EnvManager + 0x690 = the direction light travels from the VISIBLE moon/sun** (negate for "towards
+  it"). Verified with a dump + screenshot showing both: our disk (0x4F0) fitted the camera's field of view
+  (P22 = 2.27, disk within 8 px), then 0x690 projected to (917, 564) with the game's crescent moon at
+  about (890, 580). Followed at 0x6A0 by a bright colour (4.7, 3.0, 3.1), probably the disk/light colour.
+- Daytime (sun) not yet verified for 0x4F0.

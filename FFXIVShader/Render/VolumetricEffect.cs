@@ -39,6 +39,20 @@ public sealed unsafe class VolumetricEffect : IDisposable
     private const int BloomLevels = 6;
 
     private readonly FullscreenPass marchPass, compositePass, checkPass, downFirstPass, downPass, upPass;
+    private readonly FullscreenPass cloudPass, cloudTemporalPass, calibPass, sunFindPass;
+    private readonly OwnTexture sunBlocks = new(DXGI_FORMAT_R32G32B32A32_FLOAT);
+    /// <summary>Experimental, off: find the game's sun disk on screen. Unreliable (see RunSkyAndClouds).</summary>
+    public static bool UseScreenSunFinder = false;
+    private readonly OwnTexture cloudRaw = new(DXGI_FORMAT_R16G16B16A16_FLOAT);
+    private readonly OwnTexture[] cloudHistory = { new(DXGI_FORMAT_R16G16B16A16_FLOAT), new(DXGI_FORMAT_R16G16B16A16_FLOAT) };
+    private readonly OwnTexture calib = new(DXGI_FORMAT_R16G16B16A16_FLOAT);
+    private readonly CloudNoise noise = new();
+    private readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
+    private int cloudFrame, historyIndex;
+    private nint shapeSrv, detailSrv; // cloud noise volumes, once uploaded
+    private bool calibValid, historyValid;
+    private Vector4 prevView0, prevView1, prevView2;
+    private Vector3 prevCamPos;
     private readonly OwnTexture scatter = new(DXGI_FORMAT_R16G16B16A16_FLOAT);
     private readonly OwnTexture sceneCopy = new(DXGI_FORMAT_R16G16B16A16_FLOAT);
     private readonly OwnTexture[] bloom = new OwnTexture[BloomLevels];
@@ -70,7 +84,20 @@ public sealed unsafe class VolumetricEffect : IDisposable
         public Vector3 SunTint; public float BloomIntensity;
         public Vector3 ShadowTint; public float BloomRadius;
         public float TexelX, TexelY; public int FirstLevel; public float Pad0;
+        // Sky and clouds.
+        public float Time, CloudCoverage, CloudDensity, CloudBottom;
+        public float CloudThickness, CloudScale, CloudSunLight, CloudAmbient;
+        public float WindX, WindZ, SkyMix, CloudShadow;
+        public float SunIntensity, CloudFade, SunDisk, Frame;
+        public int CloudSteps, Flags, Reset; public float BeamStrength;
+        public Vector4 PrevView0, PrevView1, PrevView2; // last frame's world -> view rotation, as rows for dot()
+        public Vector4 VisibleSun; // xyz = direction to the visible sun/moon (world), w = 1 if known
+        public float Daylight;     // 1 = day (the sun is the visible body), 0 = night (the moon)
+        public Vector3 PrevCamPos; // last frame's camera position (re-projecting the rays on terrain)
+        public float RayHaze, RayHazeHeight, Pad3, Pad4;
     }
+
+    private const int FlagClouds = 1, FlagSky = 2, FlagMask = 4, FlagSunFix = 8;
 
     // Shared: constants, view-space reconstruction, sun shadow lookup, haze density.
     private const string Common = @"
@@ -90,7 +117,19 @@ cbuffer Params : register(b0)
     float3 SunTint; float BloomIntensity;
     float3 ShadowTint; float BloomRadius;
     float TexelX; float TexelY; int FirstLevel; float Pad0;
+    float Time; float CloudCoverage; float CloudDensity; float CloudBottom;
+    float CloudThickness; float CloudScale; float CloudSunLight; float CloudAmbient;
+    float WindX; float WindZ; float SkyMix; float CloudShadow;
+    float SunIntensity; float CloudFade; float SunDisk; float Frame;
+    int CloudSteps; int Flags; int Reset; float BeamStrength;
+    float4 PrevView0; float4 PrevView1; float4 PrevView2;
+    float4 VisibleSun;   // direction to the visible sun/moon (world), w = 1 if known (EnvManager + 0x690)
+    float Daylight;      // 1 = day (sun), 0 = night (moon): our sky and sun disk only by day
+    float3 PrevCamPos;
+    float RayHaze; float RayHazeHeight; float Pad3; float Pad4;
 };
+static const int FlagClouds = 1, FlagSky = 2, FlagMask = 4, FlagSunFix = 8;
+static const float SunBlock = 24;
 // Copies of the game's per-cascade constants (rows 0-2: view -> atlas u, v, depth; row 6: distance range) and sun data.
 cbuffer Cascade0 : register(b1) { float4 K0[8]; };
 cbuffer Cascade1 : register(b2) { float4 K1[8]; };
@@ -197,7 +236,424 @@ float Luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
 static const float Bayer[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };
 ";
 
-    private const string MarchHlsl = Common + @"
+    private const string CloudCommon = @"
+// ---------------- Sky and clouds (shared by the calibration, cloud, temporal and composite passes).
+// 4x1: [0] the game's average sky colour, [1] our sky -> game units (rgb), [2] where the game's sun disk was
+// last seen (world direction), [3] the shadow-light direction at that moment. Zero = not seen yet.
+Texture2D<float4> Calib : register(t9);
+Texture3D<float4> ShapeNoise : register(t10);    // Render/CloudNoise.cs: r Perlin-Worley, gba Worley fBm
+Texture3D<float4> DetailNoise : register(t11);   // rgb Worley fBm (edge erosion)
+SamplerState WrapSamp : register(s2);
+
+static const float EarthR = 6360, AtmoR = 6420;                 // km
+static const float3 BetaR = float3(5.8e-3, 13.5e-3, 33.1e-3);   // Rayleigh scattering per km
+static const float BetaM = 21e-3;                               // Mie scattering per km
+static const float PlanetR = 40000;                             // cloud-layer curvature radius (world units)
+
+float2 RaySphere(float3 o, float3 d, float r)
+{
+    float b = dot(o, d), c = dot(o, o) - r * r, h = b * b - c;
+    if (h < 0) return float2(-1, -1);
+    h = sqrt(h);
+    return float2(-b - h, -b + h);
+}
+
+float HG(float mu, float g)   // Henyey-Greenstein, scaled so that even scattering = 1
+{
+    float g2 = g * g;
+    return (1 - g2) / pow(max(1 + g2 - 2 * g * mu, 1e-4), 1.5);
+}
+
+float3 GameSkyColour() { return Calib.Load(int3(0, 0, 0)).rgb; }
+
+// The shadow-casting light's direction (from the game's shadow constants). The game keeps it away from
+// the visible sun (e.g. higher, for shorter shadows), so it's used for shadows only.
+float3 ShadowSunW() { return normalize(ToWorldDir(SunDirView())); }
+
+// The sun (or moon) as the player sees it, read from the game's environment state. The shadow light is
+// kept elsewhere by the game; that one stays for shadows only.
+float3 VisibleSunW()
+{
+    if (VisibleSun.w > 0.5) return normalize(VisibleSun.xyz);
+    float3 s = ShadowSunW();
+    if ((Flags & FlagSunFix) == 0) return s;
+    // Experimental fallback (off): offset measured from the game's sun disk found on screen.
+    float3 seen = Calib.Load(int3(2, 0, 0)).rgb, then = Calib.Load(int3(3, 0, 0)).rgb;
+    if (dot(seen, seen) < 0.25 || dot(then, then) < 0.25) return s;
+    seen = normalize(seen); then = normalize(then);
+    float3 axis = cross(then, seen);
+    float sinA = length(axis), cosA = dot(then, seen);
+    if (sinA < 1e-5) return s;
+    axis /= sinA;
+    return normalize(s * cosA + cross(axis, s) * sinA + axis * dot(axis, s) * (1 - cosA));   // Rodrigues
+}
+float3 SkyToGame() { return Calib.Load(int3(1, 0, 0)).rgb; }
+
+// Sunlight left after crossing the atmosphere from an altitude (km): reddens and dims at sunset.
+float3 SunTransmittance(float3 sunDir, float altKm)
+{
+    float3 o = float3(0, EarthR + altKm, 0);
+    if (RaySphere(o, sunDir, EarthR).x > 0) return 0;
+    float len = RaySphere(o, sunDir, AtmoR).y, ds = len / 6, odR = 0, odM = 0;
+    [unroll] for (int k = 0; k < 6; k++)
+    {
+        float h = length(o + sunDir * (k + 0.5) * ds) - EarthR;
+        odR += exp(-h / 8) * ds;
+        odM += exp(-h / 1.2) * ds;
+    }
+    return exp(-(BetaR * odR + BetaM * 1.1 * odM));
+}
+
+// Single-scattering physical sky (Rayleigh + Mie), radiance for a sun of intensity SunIntensity.
+float3 SkyRadiance(float3 dir, float3 sunDir)
+{
+    float3 o = float3(0, EarthR + 0.3, 0);
+    float tMax = RaySphere(o, dir, AtmoR).y;
+    float ground = RaySphere(o, dir, EarthR).x;
+    if (ground > 0) tMax = ground;
+    float ds = tMax / 12, odR = 0, odM = 0;
+    float3 sumR = 0, sumM = 0;
+    [loop] for (int s = 0; s < 12; s++)
+    {
+        float3 p = o + dir * (s + 0.5) * ds;
+        float h = length(p) - EarthR;
+        float dR = exp(-h / 8) * ds, dM = exp(-h / 1.2) * ds;
+        odR += dR; odM += dM;
+        if (RaySphere(p, sunDir, EarthR).x > 0) continue;   // in the planet's shadow
+        float lLen = RaySphere(p, sunDir, AtmoR).y, lds = lLen / 4, lR = 0, lM = 0;
+        [unroll] for (int k = 0; k < 4; k++)
+        {
+            float lh = length(p + sunDir * (k + 0.5) * lds) - EarthR;
+            lR += exp(-lh / 8) * lds;
+            lM += exp(-lh / 1.2) * lds;
+        }
+        float3 T = exp(-(BetaR * (odR + lR) + BetaM * 1.1 * (odM + lM)));
+        sumR += T * dR;
+        sumM += T * dM;
+    }
+    float mu = dot(dir, sunDir);
+    float phaseR = 3.0 / (16 * 3.14159265) * (1 + mu * mu);
+    float phaseM = HG(mu, 0.76) / (4 * 3.14159265);
+    return SunIntensity * (sumR * BetaR * phaseR + sumM * BetaM * phaseM);
+}
+
+// Cloud layer height fraction (0 = base, 1 = top) of a world point, on a gently curved layer around the camera.
+float CloudHeightFrac(float3 p)
+{
+    float3 centre = InvView3.xyz - float3(0, PlanetR, 0);
+    return (length(p - centre) - PlanetR - CloudBottom) / CloudThickness;
+}
+
+// Cloud density (extinction per world unit) at a world point, shaped the Nubis way (Schneider):
+// base shape = Perlin-Worley pushed by Worley fBm; a cumulus height profile; coverage cuts it so only
+// the densest parts survive (sharp, defined edges); detail noise erodes those edges into cauliflower
+// billows at the top and wisps at the base. detail = false gives the cheap coarse shape.
+static const float EdgeWidth = 0.2;   // how quickly density rises inside the cloud edge (smaller = crisper)
+float Remap(float v, float lo, float hi, float newLo, float newHi) { return newLo + (v - lo) / max(hi - lo, 1e-5) * (newHi - newLo); }
+
+float CloudDensityAt(float3 p, bool detail)
+{
+    float hf = CloudHeightFrac(p);
+    if (hf <= 0 || hf >= 1) return 0;
+    float3 wind = float3(WindX, 0, WindZ) * Time;
+    float3 q = (p + wind) / CloudScale;
+    float hq = hf * CloudThickness / CloudScale;
+    float3 sp = float3(q.x, hq, q.z) + float3(0.1, 0, 0.05) * hf;          // slight lean with height
+
+    // Where in the sky there are clouds: very low-frequency noise as a weather map (+-0.3 coverage).
+    float weather = ShapeNoise.SampleLevel(WrapSamp, float3(q.x * 0.13, 0.31, q.z * 0.13), 0).r;
+    float coverage = saturate(CloudCoverage + (weather - 0.5) * 0.6);
+
+    // Base shape (noise channels are normalised to 0..1): Perlin-Worley, broken up by Worley fBm.
+    float4 n = ShapeNoise.SampleLevel(WrapSamp, sp, 0);
+    float fbm = n.g * 0.625 + n.b * 0.25 + n.a * 0.125;
+    float base = n.r - (1 - fbm) * 0.3;
+
+    // Cumulus profile: rounded base over the bottom 8%, full in the middle, tapering to round tops.
+    float profile = saturate(Remap(hf, 0.0, 0.08, 0, 1)) * saturate(Remap(hf, 0.35, 1.0, 1, 0));
+
+    // Coverage keeps only the densest parts (so about that fraction of the sky has cloud), with
+    // defined edges; density then rises quickly towards the cores.
+    float c = saturate(Remap(base * profile, 1 - coverage, 1 - coverage + EdgeWidth, 0, 1));
+    if (detail && c > 0)
+    {
+        float3 dn = DetailNoise.SampleLevel(WrapSamp, sp * 9.3 + float3(0, -Time * 0.002, 0), 0).rgb;
+        float dfbm = dn.r * 0.625 + dn.g * 0.25 + dn.b * 0.125;
+        float erode = lerp(dfbm, 1 - dfbm, saturate(hf * 6));             // wisps low, billows high
+        c = saturate(Remap(c, erode * 0.45, 1, 0, 1));
+    }
+    return c * CloudDensity;
+}
+
+// Distance along a ray from the camera where it enters / leaves the cloud layer.
+bool CloudSpan(float3 dir, out float t0, out float t1)
+{
+    float3 o = float3(0, PlanetR, 0);                 // camera relative to the layer's centre
+    float2 inner = RaySphere(o, dir, PlanetR + CloudBottom);
+    float2 outer = RaySphere(o, dir, PlanetR + CloudBottom + CloudThickness);
+    t0 = 0; t1 = 0;
+    if (CloudBottom > 0) { t0 = inner.y; t1 = outer.y; }                 // below the clouds
+    else if (CloudBottom + CloudThickness > 0) { t0 = 0; t1 = outer.y; } // inside them
+    else                                                                  // above them
+    {
+        if (outer.x <= 0) return false;
+        t0 = outer.x;
+        t1 = inner.x > 0 ? inner.x : outer.y;
+    }
+    return t1 > t0;
+}
+
+// Shadow of the clouds on a world point: march a few samples up through the layer towards the sun.
+float CloudShadowAt(float3 p, float3 sunW)
+{
+    if (sunW.y < 0.02) return 1;
+    float od = 0;
+    float hf0 = CloudHeightFrac(p);
+    float toBase = max(0, -hf0) * CloudThickness / sunW.y;
+    float through = CloudThickness / sunW.y;
+    [unroll] for (int k = 0; k < 4; k++)
+        od += CloudDensityAt(p + sunW * (toBase + (k + 0.5) / 4 * through), false) * through / 4;
+    return exp(-od);
+}
+
+// Sun radiance reaching the clouds (reddened at sunset), in game units. HG() is scaled so even
+// scattering = 1, hence the 1/(4 pi).
+float3 CloudSunColour(float3 sunW)
+{
+    return SunTransmittance(sunW, (CloudBottom + CloudThickness * 0.5) / 1000 + 0.5) * SunIntensity * SkyToGame()
+         * CloudSunLight * 1.6 / (4 * 3.14159265);
+}
+
+// Sun rays: sunlight scattered by the air between the camera and the cloud base, missing wherever the
+// clouds shadow it, so light streams through the gaps. Thin air that thins out with height.
+// God rays: a layer of hazy air (thinning with height) between the camera and the cloud base, lit by the
+// sun wherever the clouds above let it through and dimming whatever is behind it. Lit columns glow,
+// shadowed ones stay dark: crepuscular rays. Returns the light added; airT = how much of the
+// background still shows through.
+float3 SunBeams(float3 dirW, float3 sunW, float sceneDist, float jitter, out float airT)
+{
+    airT = 1;
+    if (RayHaze <= 0) return 0;
+    float len = min(sceneDist, 16000);
+    float c0, c1;
+    if (CloudBottom > 0 && dirW.y > 0 && CloudSpan(dirW, c0, c1)) len = min(len, c0);
+    float3 sunLight = CloudSunColour(sunW) * BeamStrength * lerp(0.3, 1, Daylight);
+    float3 ambient = GameSkyColour() * 0.6;
+    float mu = dot(dirW, sunW);
+    float phase = lerp(HG(mu, 0.65), 1, 0.25);                    // bright towards the sun, visible from the side
+    bool sunUpHere = sunW.y > 0.02;
+    float dt = len / 40;
+    float3 L = 0;
+    [loop] for (int k = 0; k < 40; k++)
+    {
+        float t = (k + jitter) * dt;
+        float h = dirW.y * t;                                        // height above the camera
+        float sigma = RayHaze * min(exp(-h / max(RayHazeHeight, 10)), 3);   // denser in valleys, thin aloft
+        float stepT = exp(-sigma * dt);
+        float lit = sunUpHere ? CloudShadowAt(InvView3.xyz + dirW * t, sunW) : 0;
+        L += airT * (sunLight * phase * lit + ambient) * (1 - stepT);
+        airT *= stepT;
+    }
+    return L;
+}
+";
+
+    // Clouds, pass 1 (half resolution): ray-march the cloud layer along each view ray.
+    // Output: rgb = light scattered towards the camera (game units), a = transmittance.
+    private const string CloudHlsl = Common + CloudCommon + @"
+float4 PSMain(VsOut i) : SV_Target
+{
+    float d = Depth.SampleLevel(PointSamp, i.uv, 0);
+    float sceneDist = d > 0 ? length(ViewPos(i.uv)) : 1e9;
+    float3 dirW = normalize(ToWorldDir(ViewRay(i.uv)));
+    float t0, t1;
+    float3 sunW = VisibleSunW();
+    float jitter = frac(52.9829189 * frac(dot(i.pos.xy + Frame * 5.588238, float2(0.06711056, 0.00583715))));
+    float airT;
+    float3 beams = SunBeams(dirW, sunW, sceneDist, jitter, airT);
+
+    // From below, a cloud layer can't be seen under the horizon (only its far side, through the planet).
+    bool hasSpan = CloudSpan(dirW, t0, t1) && !(CloudBottom > 0 && dirW.y < 0);
+    t1 = min(min(t1, sceneDist), t0 + 30000);
+    if (!hasSpan || t1 <= t0) return float4(beams, airT);
+
+    float3 sunLight = CloudSunColour(sunW);
+    float3 ambient = GameSkyColour() * CloudAmbient;
+    float mu = dot(dirW, sunW);
+    // Phase: a moderate forward lobe (silver lining) plus a back lobe, never a blinding spike.
+    float phase = lerp(HG(mu, 0.6), HG(mu, -0.25), 0.5);
+    float lightScale = CloudThickness / 600;
+
+    int steps = clamp(CloudSteps, 8, 256);
+    // Two speeds: big steps through empty air on the coarse shape; once inside a cloud, step back and
+    // march 3x finer with the detailed shape, until a few empty samples in a row.
+    float dtCoarse = max((t1 - t0) / steps, 4);
+    float dtFine = dtCoarse / 3;
+    float3 cam = InvView3.xyz;
+    float3 L = 0;
+    float T = 1;
+    float firstHit = -1;
+    float t = t0 + jitter * dtCoarse;
+    bool fine = false;
+    int empty = 0;
+    [loop] for (int it = 0; it < 320 && t < t1; it++)
+    {
+        float3 p = cam + dirW * t;
+        if (!fine)
+        {
+            if (CloudDensityAt(p, false) > 0) { fine = true; empty = 0; t = max(t0, t - dtCoarse * 0.67); }
+            else t += dtCoarse;
+            continue;
+        }
+        float dens = CloudDensityAt(p, true);
+        if (dens <= 0)
+        {
+            if (++empty > 5) fine = false;
+            t += dtFine;
+            continue;
+        }
+        empty = 0;
+        if (firstHit < 0) firstHit = t;
+
+        // Self-shadowing: march towards the sun, growing steps, plus one far sample.
+        float od = 0, lt = 0;
+        [unroll] for (int k = 0; k < 6; k++)
+        {
+            float len = (12 << k) * lightScale;
+            lt += len * 0.5;
+            od += CloudDensityAt(p + sunW * lt, k < 2) * len;
+            lt += len * 0.5;
+        }
+        // Light inside the cloud: Beer's law, with a soft second term standing in for multiple
+        // scattering (lets light into thick parts), and powder darkening of the edges facing the sun.
+        float beer = max(exp(-od), exp(-od * 0.25) * 0.3);
+        float powder = 1 - exp(-od * 2 - dens * dtFine * 4);
+        float sunPart = beer * lerp(1, powder, saturate(0.5 - 0.5 * mu) * 0.8 + 0.2) * phase;
+        float hf = CloudHeightFrac(p);
+        float3 ambientHere = ambient * lerp(0.3, 1.0, saturate(hf * 1.2)) ;   // darker bases, bright tops
+        float3 S = sunLight * sunPart + ambientHere;
+        float stepT = exp(-dens * dtFine);
+        L += T * S * (1 - stepT);                                          // energy-conserving step
+        T *= stepT;
+        if (T < 0.01) break;
+        t += dtFine;
+    }
+    // Far clouds fade into the sky (aerial perspective).
+    float fade = firstHit > 0 ? exp(-firstHit / max(CloudFade, 100)) : 1;
+    return float4(beams + airT * L * fade, airT * lerp(1, T, fade));     // air in front of the clouds
+}";
+
+    // Clouds, pass 2 (half resolution): blend with last frame's clouds, re-projected by view direction
+    // (clouds are far away), clamped to this frame's neighbourhood so movement doesn't leave ghosts.
+    private const string CloudTemporalHlsl = Common + CloudCommon + @"
+Texture2D<float4> Raw : register(t2);
+Texture2D<float4> History : register(t3);
+float4 PSMain(VsOut i) : SV_Target
+{
+    float4 cur = Raw.SampleLevel(PointSamp, i.uv, 0);
+    if (Reset != 0) return cur;
+    // Sky: re-project by direction (far away). Terrain: by its world position from last frame's camera.
+    float3 dirW = normalize(ToWorldDir(ViewRay(i.uv)));
+    float d = Depth.SampleLevel(PointSamp, i.uv, 0);
+    float3 rel = d > 0 ? InvView3.xyz + dirW * length(ViewPos(i.uv)) - PrevCamPos : dirW;
+    float3 pv = float3(dot(rel, PrevView0.xyz), dot(rel, PrevView1.xyz), dot(rel, PrevView2.xyz));
+    if (pv.z >= -1e-3) return cur;
+    float2 puv = float2(pv.x * P11 / -pv.z * 0.5 + 0.5, 0.5 - pv.y * P22 / -pv.z * 0.5);
+    if (any(puv < 0) || any(puv > 1)) return cur;
+    float4 lo = cur, hi = cur;
+    [unroll] for (int y = -1; y <= 1; y++)
+    [unroll] for (int x = -1; x <= 1; x++)
+    {
+        float4 n = Raw.SampleLevel(PointSamp, i.uv + float2(x, y) * float2(TexelX, TexelY), 0);
+        lo = min(lo, n); hi = max(hi, n);
+    }
+    float4 pad = (hi - lo) * 0.25;
+    float4 hist = clamp(History.SampleLevel(LinearSamp, puv, 0), lo - pad, hi + pad);
+    return lerp(hist, cur, 0.12);
+}";
+
+    // Sky calibration (2x1 target, blended over time): the game's average sky colour, and the colour
+    // scale that makes our physical sky match the game's brightness and tint (day, sunset and night).
+    // Sky calibration (4x1 target, blended over time): the game's average sky colour; the colour scale
+    // that makes our physical sky match the game's brightness and tint (day, sunset and night); and where
+    // the game's sun disk is (the brightest sky spot, via SunFindHlsl's per-block maxima).
+    private const string CalibHlsl = Common + CloudCommon + @"
+Texture2D<float4> SceneIn : register(t2);
+Texture2D<float4> SunBlocks : register(t3);
+float4 PSMain(VsOut i) : SV_Target
+{
+    int px = (int)i.pos.x;
+    float3 game = 0; float n = 0;
+    [loop] for (int y = 0; y < 4; y++)
+    [loop] for (int x = 0; x < 8; x++)
+    {
+        float2 uv = float2((x + 0.5) / 8, 0.04 + y * 0.15);
+        if (Depth.SampleLevel(PointSamp, uv, 0) > 0) continue;              // not sky
+        game += min(SceneIn.SampleLevel(PointSamp, uv, 0).rgb, 1000);
+        n += 1;
+    }
+    if (n < 1) return float4(0, 0, 0, 0);                                   // no sky visible: keep the old values
+    game /= n;
+    float a = Reset != 0 ? 1 : 0.06;
+    if (px == 0) return float4(game, a);
+
+    // The game's sun disk: the brightest sky spot, if far brighter than the sky around it.
+    int2 blocks = int2(ceil(Width / SunBlock), ceil(Height / SunBlock));
+    float best = 0; float2 bestUv = 0;
+    [loop] for (int by = 0; by < blocks.y; by++)
+    [loop] for (int bx = 0; bx < blocks.x; bx++)
+    {
+        float4 b = SunBlocks.Load(int3(bx, by, 0));
+        if (b.x > best) { best = b.x; bestUv = b.yz; }
+    }
+    bool found = best > max(Luma(game) * 5, 1e-3);
+    float3 seen = normalize(ToWorldDir(ViewRay(bestUv)));
+
+    if (px == 1)
+    {
+        // Our sky at the same spots, with the sun where it is seen (or the shadow light if not seen).
+        float3 sunW = found ? seen : ShadowSunW();
+        float3 ours = 0;
+        [loop] for (int y2 = 0; y2 < 4; y2++)
+        [loop] for (int x2 = 0; x2 < 8; x2++)
+        {
+            float2 uv = float2((x2 + 0.5) / 8, 0.04 + y2 * 0.15);
+            if (Depth.SampleLevel(PointSamp, uv, 0) > 0) continue;
+            ours += SkyRadiance(normalize(ToWorldDir(ViewRay(uv))), sunW);
+        }
+        ours /= n;
+        float lumaScale = Luma(game) / max(Luma(ours), 1e-6);
+        float3 rgbScale = game / max(ours, 1e-6);
+        return float4(clamp(lerp(lumaScale.xxx, rgbScale, 0.5), 0, 1e4), a);
+    }
+    if (!found) return float4(0, 0, 0, 0);                                  // not visible: keep the last sighting
+    float k = Reset != 0 ? 1 : 0.3;
+    return px == 2 ? float4(seen, k) : float4(ShadowSunW(), k);
+}";
+
+    private const int SunBlockSize = 24;
+
+    // Sun finder, pass 1: for each 24x24 block of the screen, the brightest sky pixel of the game's HDR
+    // scene (luma, uv). The calibration pass then picks the brightest block.
+    private const string SunFindHlsl = Common + @"
+Texture2D<float4> SceneIn : register(t2);
+float4 PSMain(VsOut i) : SV_Target
+{
+    int2 origin = int2(i.pos.xy) * 24;
+    float best = 0; float2 bestUv = 0;
+    [loop] for (int y = 0; y < 24; y++)
+    [loop] for (int x = 0; x < 24; x++)
+    {
+        int2 p = origin + int2(x, y);
+        if (p.x >= (int)Width || p.y >= (int)Height) continue;
+        if (Depth.Load(int3(p, 0)) > 0) continue;                           // not sky
+        float l = Luma(SceneIn.Load(int3(p, 0)).rgb);
+        if (l > best) { best = l; bestUv = (p + 0.5) / float2(Width, Height); }
+    }
+    return float4(best, bestUv, 0);
+}";
+
+    private const string MarchHlsl = Common + CloudCommon + @"
 // Output: rgb = sunlight scattered towards the camera within MaxDistance (shadowed by the shadow map).
 float4 PSMain(VsOut i) : SV_Target
 {
@@ -221,7 +677,7 @@ float4 PSMain(VsOut i) : SV_Target
         light += lit * density * transmittance * stepLen;
         transmittance *= exp(-density * stepLen);
     }
-    return float4(light * Phase(dot(dir, SunDirView()), Anisotropy) * Color * Intensity, 1);
+    return float4(light * Phase(dot(normalize(ToWorldDir(dir)), VisibleSunW()), Anisotropy) * Color * Intensity, 1);
 }";
 
     // Bloom pyramid: 13-tap downsample (Karis-weighted on the first level to tame fireflies).
@@ -270,13 +726,35 @@ float4 PSMain(VsOut i) : SV_Target
     return float4(r / 16, 0);
 }";
 
-    private const string CompositeHlsl = Common + @"
+    private const string CompositeHlsl = Common + CloudCommon + @"
 Texture2D<float4> Scatter : register(t2);
 Texture2D<float4> Scene : register(t3);
 Texture2D<float> GameMask : register(t4);
 Texture2D<float4> Normals : register(t5);
 Texture2D<float4> Bloom : register(t6);
 Texture2D<float4> Lowest : register(t7);
+Texture2D<float4> Clouds : register(t8);        // half resolution: rgb = cloud light, a = transmittance
+
+// Half-resolution clouds, upsampled without bleeding across depth edges (e.g. sky behind a rooftop).
+float4 CloudsAt(float2 uv, float centre)
+{
+    float2 size = float2(floor((Width + 1) / 2), floor((Height + 1) / 2));
+    float2 p = uv * size - 0.5;
+    float2 b = floor(p), f = p - b;
+    float4 sum = 0; float weight = 0;
+    [unroll] for (int k = 0; k < 4; k++)
+    {
+        float2 o = float2(k & 1, k >> 1);
+        float2 tuv = (b + o + 0.5) / size;
+        float dist = LinearDistance(Depth.SampleLevel(PointSamp, tuv, 0));
+        float bil = (o.x > 0 ? f.x : 1 - f.x) * (o.y > 0 ? f.y : 1 - f.y);
+        float w = bil * exp(-abs(dist - centre) / (centre * 0.05 + 0.5)) + 1e-5;
+        sum += Clouds.SampleLevel(PointSamp, tuv, 0) * w;
+        weight += w;
+    }
+    return sum / weight;
+}
+
 
 // Light shafts, with a depth-aware 4x4 blur that removes the 4x4 jitter pattern without bleeding across edges.
 float3 Shafts(float2 uv, float centre)
@@ -317,6 +795,25 @@ float4 PSMain(VsOut i) : SV_Target
     float3 sunW = normalize(ToWorldDir(sunV));
     float sunUp = saturate(sunW.y * 4 + 0.2);                 // fade sun effects as it sets
     float brightness = AverageBrightness();
+    float3 visW = VisibleSunW();                               // the sun as seen (sky, glow); sunW = shadows
+
+    // Our physical sky (with a sun disk) in place of the game's sky by day; the game's sky at night.
+    if (sky && (Flags & FlagSky) != 0)
+    {
+        float day = smoothstep(-0.04, 0.08, visW.y) * Daylight;   // night: keep the game's sky and moon
+        float mu = dot(dirW, visW);
+        float disk = smoothstep(0.999955, 0.99998, mu) * SunDisk * 40;
+        float3 ours = (SkyRadiance(dirW, visW) + SunTransmittance(visW, 0.3) * SunIntensity * disk) * SkyToGame();
+        scene = lerp(scene, ours, saturate(SkyMix) * day);
+    }
+
+    // Cloud shadows on the ground (only where the sun reaches, when the game's sun mask is known).
+    if (!sky && (Flags & FlagClouds) != 0 && CloudShadow > 0)
+    {
+        float lit = (Flags & FlagMask) != 0 ? GameMask.SampleLevel(PointSamp, i.uv, 0) : 1;
+        float shade = CloudShadowAt(InvView3.xyz + dirW * dist, sunW);
+        scene *= lerp(1, shade, CloudShadow * lit * sunUp);
+    }
 
     // Relight: warm boosted sunlight where lit and facing the sun, cool skylight in shade.
     if (!sky && RelightStrength > 0)
@@ -328,11 +825,18 @@ float4 PSMain(VsOut i) : SV_Target
         scene *= lerp(1, mult, RelightStrength);
     }
 
+    // Clouds in front of whatever is behind them.
+    if ((Flags & FlagClouds) != 0)
+    {
+        float4 c = CloudsAt(i.uv, sky ? 1e6 : dist);
+        scene = scene * c.a + c.rgb;
+    }
+
     // Aerial perspective: height haze over the whole distance.
     float nearLen = min(dist, MaxDistance);
     float T = exp(-OpticalDepth(dist, dirW.y));
     float TNear = exp(-OpticalDepth(nearLen, dirW.y));
-    float phase = Phase(dot(dirV, sunV), Anisotropy);
+    float phase = Phase(dot(dirW, visW), Anisotropy);
     float3 sunNear = Shafts(i.uv, sky ? 1e6 : dist);                             // shadowed
     float3 sunFar = (TNear - T) * phase * Color * Intensity;                     // beyond shaft range
     float3 skyLight = (1 - T) * AmbientColor * AmbientIntensity;
@@ -369,14 +873,19 @@ float4 PSMain(VsOut i) : SV_Target
         downFirstPass = new FullscreenPass("Bloom down (first)", DownHlsl, sizeof(Params), FullscreenPass.WriteAll());
         downPass = new FullscreenPass("Bloom down", DownHlsl, sizeof(Params), FullscreenPass.WriteAll());
         upPass = new FullscreenPass("Bloom up", UpHlsl, sizeof(Params), FullscreenPass.Add());
+        cloudPass = new FullscreenPass("Clouds", CloudHlsl, sizeof(Params), FullscreenPass.WriteAll());
+        cloudTemporalPass = new FullscreenPass("Clouds temporal", CloudTemporalHlsl, sizeof(Params), FullscreenPass.WriteAll());
+        calibPass = new FullscreenPass("Sky calibration", CalibHlsl, sizeof(Params), FullscreenPass.AlphaBlendRgb());
+        sunFindPass = new FullscreenPass("Sun finder", SunFindHlsl, sizeof(Params), FullscreenPass.WriteAll());
         try { D3DUtil.GetGameDevice(out ctx, out device); }
         catch (Exception e) { Status = "Init failed: " + e.Message; }
-        foreach (var p in new[] { marchPass, compositePass, checkPass, downFirstPass, downPass, upPass })
+        foreach (var p in new[] { marchPass, compositePass, checkPass, downFirstPass, downPass, upPass, cloudPass, cloudTemporalPass, calibPass, sunFindPass })
             if (!p.Ready) Status = "Init failed: " + p.Error;
     }
 
     private bool Ready => marchPass.Ready && compositePass.Ready && checkPass.Ready &&
-                          downFirstPass.Ready && downPass.Ready && upPass.Ready && device != null;
+                          downFirstPass.Ready && downPass.Ready && upPass.Ready &&
+                          cloudPass.Ready && cloudTemporalPass.Ready && calibPass.Ready && sunFindPass.Ready && device != null;
 
     /// <summary>Render thread, from the DoSetTargetCommand hook, BEFORE the game performs the switch.</summary>
     public void OnSetTarget(RenderCommandSetTarget* cmd)
@@ -443,6 +952,30 @@ float4 PSMain(VsOut i) : SV_Target
             ShadowTint = s.ShadowTint,
             BloomIntensity = Math.Max(0f, s.BloomIntensity),
             BloomRadius = Math.Max(0.1f, s.BloomRadius),
+            Time = (float)clock.Elapsed.TotalSeconds,
+            CloudCoverage = Math.Clamp(s.CloudCoverage, 0f, 1f),
+            CloudDensity = Math.Max(0f, s.CloudDensity),
+            CloudBottom = s.CloudBottom,
+            CloudThickness = Math.Max(20f, s.CloudThickness),
+            CloudScale = Math.Max(100f, s.CloudScale),
+            CloudSunLight = Math.Max(0f, s.CloudSunLight),
+            CloudAmbient = Math.Max(0f, s.CloudAmbient),
+            WindX = s.WindSpeed * MathF.Cos(s.WindDirection * MathF.PI / 180),
+            WindZ = s.WindSpeed * MathF.Sin(s.WindDirection * MathF.PI / 180),
+            SkyMix = Math.Clamp(s.SkyMix, 0f, 1f),
+            CloudShadow = Math.Clamp(s.CloudShadow, 0f, 1f),
+            SunIntensity = 20f,
+            CloudFade = Math.Max(100f, s.CloudFade),
+            SunDisk = Math.Max(0f, s.SunDisk),
+            Frame = cloudFrame % 1024,
+            CloudSteps = Math.Clamp(s.CloudSteps, 8, 256),
+            BeamStrength = Math.Max(0f, s.SunRays),
+            PrevView0 = prevView0, PrevView1 = prevView1, PrevView2 = prevView2,
+            VisibleSun = ReadVisibleSun(),
+            Daylight = ReadDaylight(),
+            PrevCamPos = prevCamPos,
+            RayHaze = Math.Max(0f, s.RayHaze),
+            RayHazeHeight = Math.Max(10f, s.RayHazeHeight),
         };
         if (cam != null)
         {
@@ -458,6 +991,30 @@ float4 PSMain(VsOut i) : SV_Target
             }
         }
         return p;
+    }
+
+    /// <summary>
+    /// The visible sun/moon direction: EnvManager + 0x690 holds the direction its light travels (from the
+    /// sun/moon), found by searching memory against the camera pointed at the moon (docs/findings.md).
+    /// Not in ClientStructs, so read by offset and sanity-checked (must be a unit vector).
+    /// </summary>
+    private static Vector4 ReadVisibleSun()
+    {
+        var env = FFXIVClientStructs.FFXIV.Client.Graphics.Environment.EnvManager.Instance();
+        if (env == null) return Vector4.Zero;
+        var v = -*(Vector3*)((byte*)env + 0x690);
+        var len = v.Length();
+        return float.IsFinite(len) && MathF.Abs(len - 1) < 0.05f ? new Vector4(v / len, 1) : Vector4.Zero;
+    }
+
+    /// <summary>Day factor from the Eorzean clock (EnvManager.DayTimeSeconds): sun up ~6:00 to ~18:00.</summary>
+    private static float ReadDaylight()
+    {
+        var env = FFXIVClientStructs.FFXIV.Client.Graphics.Environment.EnvManager.Instance();
+        if (env == null) return 1;
+        var hour = env->DayTimeSeconds % 86400f / 3600f;
+        static float Smooth(float a, float b, float x) { var t = Math.Clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); }
+        return Smooth(4.5f, 6.5f, hour) * (1 - Smooth(17.5f, 19.5f, hour));
     }
 
     private void RunAtmosphere(RenderTargetManager* rtm)
@@ -506,22 +1063,102 @@ float4 PSMain(VsOut i) : SV_Target
             if (!upPass.Draw(bloom[i], inputs, &p)) { Status = "Bloom up: " + upPass.Error; return; }
         }
 
-        // 2. Light shafts.
+        // 2. Sky calibration (incl. finding the game's sun disk) and clouds.
         var mp = MakeParams(w, h);
-        Span<nint> marchIn = stackalloc nint[] { depthSrv, atlas };
+        var cloudsSrv = (nint)sceneCopy.Srv; // placeholder when clouds are off (not read)
+        if (!RunSkyAndClouds(w, h, depthSrv, atlas, cbs, ref mp, ref cloudsSrv)) return;
+        var calibSrv = calibValid ? (nint)calib.Srv : (nint)sceneCopy.Srv;
+
+        // 3. Light shafts (their glow faces the visible sun: needs the calibration).
+        Span<nint> marchIn = stackalloc nint[] { depthSrv, atlas, depthSrv, depthSrv, depthSrv, depthSrv, depthSrv, depthSrv, depthSrv, calibSrv };
         if (!marchPass.Draw(scatter, marchIn, &mp, cbs)) { Status = "March pass: " + marchPass.Error; return; }
 
-        // 3. Composite into the HDR scene. Without a fresh game mask, relighting is skipped.
+        // 4. Composite into the HDR scene. Without a fresh game mask, relighting is skipped.
         if (!maskCopied) mp.RelightStrength = 0;
+        else mp.Flags |= FlagMask;
         var maskSrv = maskCopied ? (nint)maskCopy.Srv : (nint)sceneCopy.Srv;
         Span<nint> compIn = stackalloc nint[]
         {
             depthSrv, atlas, (nint)scatter.Srv, (nint)sceneCopy.Srv, maskSrv,
             FullscreenPass.Srv(normals), (nint)bloom[0].Srv, (nint)bloom[BloomLevels - 1].Srv,
+            cloudsSrv, calibSrv, shapeSrv != 0 ? shapeSrv : (nint)sceneCopy.Srv, detailSrv != 0 ? detailSrv : (nint)sceneCopy.Srv,
         };
         if (!compositePass.Draw(scene, compIn, &mp, cbs)) { Status = "Composite pass: " + compositePass.Error; return; }
         ranThisFrame = true;
         Status = "Running.";
+    }
+
+    /// <summary>
+    /// Sky calibration (game sky colour + our-sky-to-game scale, smoothed over frames) and the half-resolution
+    /// cloud march + temporal blend. Sets the sky/cloud flags in <paramref name="mp"/> for the composite.
+    /// </summary>
+    private bool RunSkyAndClouds(uint w, uint h, nint depthSrv, nint atlas, ReadOnlySpan<nint> cbs, ref Params mp, ref nint cloudsSrv)
+    {
+        var s = Settings;
+        var clouds = s.CloudsEnabled && noise.TryGet(device, out shapeSrv, out detailSrv);
+
+        // Find the game's sun disk: brightest sky pixel per 24x24 block, then overall (in the calibration).
+        uint bw = (w + SunBlockSize - 1) / SunBlockSize, bh = (h + SunBlockSize - 1) / SunBlockSize;
+        if (!sunBlocks.Ensure(device, bw, bh)) { Status = "Could not create the sun finder texture."; return false; }
+        Span<nint> findIn = stackalloc nint[] { depthSrv, atlas, (nint)sceneCopy.Srv };
+        // Screen-based sun finding is OFF: it latched onto spots beside the moon (and onto our own glow,
+        // which fed back). The pass stays for experiments; the blocks are cleared so nothing is "found".
+        var fp = mp;
+        if (UseScreenSunFinder && !sunFindPass.Draw(sunBlocks, findIn, &fp, cbs)) { Status = "Sun finder: " + sunFindPass.Error; return false; }
+        if (!UseScreenSunFinder)
+        {
+            var zero = Vector4.Zero;
+            ctx->ClearRenderTargetView(sunBlocks.Rtv, (float*)&zero);
+        }
+
+        // Calibration (4x1), blended into last frame's values; reset when (re)created.
+        var fresh = calib.Width != 4 || calib.Height != 1 || !calibValid;
+        if (!calib.Ensure(device, 4, 1)) { Status = "Could not create the sky calibration texture."; return false; }
+        var cp = mp;
+        cp.Reset = fresh ? 1 : 0;
+        cp.Flags &= ~FlagSunFix; // the pass writes the calibration, so it can't read the stored sun offset
+        Span<nint> calibIn = stackalloc nint[] { depthSrv, atlas, (nint)sceneCopy.Srv, (nint)sunBlocks.Srv };
+        if (!calibPass.Draw(calib, calibIn, &cp, cbs)) { Status = "Sky calibration: " + calibPass.Error; return false; }
+        calibValid = true;
+        if (UseScreenSunFinder) mp.Flags |= FlagSunFix;
+        if (s.SkyEnabled) mp.Flags |= FlagSky;
+        if (!clouds) { historyValid = false; return true; }
+
+        // Clouds at half resolution, then the temporal blend.
+        uint hw = (w + 1) / 2, hh = (h + 1) / 2;
+        if (!cloudRaw.Ensure(device, hw, hh) || !cloudHistory[0].Ensure(device, hw, hh) || !cloudHistory[1].Ensure(device, hw, hh))
+        { Status = "Could not create cloud textures."; return false; }
+        var cl = mp;
+        cl.TexelX = 1f / hw;
+        cl.TexelY = 1f / hh;
+        cl.Reset = historyValid ? 0 : 1;
+        Span<nint> cloudIn = stackalloc nint[]
+        {
+            depthSrv, atlas, depthSrv, depthSrv, depthSrv, depthSrv, depthSrv, depthSrv, depthSrv, (nint)calib.Srv, shapeSrv, detailSrv,
+        };
+        if (!cloudPass.Draw(cloudRaw, cloudIn, &cl, cbs)) { Status = "Cloud pass: " + cloudPass.Error; return false; }
+        var prev = cloudHistory[historyIndex];
+        var next = cloudHistory[1 - historyIndex];
+        Span<nint> temporalIn = stackalloc nint[] { depthSrv, atlas, (nint)cloudRaw.Srv, (nint)prev.Srv };
+        if (!cloudTemporalPass.Draw(next, temporalIn, &cl, cbs)) { Status = "Cloud temporal pass: " + cloudTemporalPass.Error; return false; }
+        historyIndex = 1 - historyIndex;
+        historyValid = true;
+        cloudFrame++;
+        cloudsSrv = (nint)next.Srv;
+        mp.Flags |= FlagClouds;
+
+        // Remember this frame's view rotation for next frame's re-projection.
+        var cam = RenderInfo.GetRenderCamera();
+        if (cam != null)
+        {
+            var v = (Matrix4x4)cam->ViewMatrix;
+            prevView0 = new Vector4(v.M11, v.M21, v.M31, 0);
+            prevView1 = new Vector4(v.M12, v.M22, v.M32, 0);
+            prevView2 = new Vector4(v.M13, v.M23, v.M33, 0);
+            v.M14 = 0; v.M24 = 0; v.M34 = 0; v.M44 = 1;
+            if (Matrix4x4.Invert(v, out var iv)) prevCamPos = new Vector3(iv.M41, iv.M42, iv.M43);
+        }
+        return true;
     }
 
     private void QueueDump(RenderTargetManager* rtm)
@@ -591,7 +1228,12 @@ float4 PSMain(VsOut i) : SV_Target
 
     public void Dispose()
     {
-        foreach (var p in new[] { marchPass, compositePass, checkPass, downFirstPass, downPass, upPass }) p.Dispose();
+        foreach (var p in new[] { marchPass, compositePass, checkPass, downFirstPass, downPass, upPass, cloudPass, cloudTemporalPass, calibPass, sunFindPass }) p.Dispose();
+        sunBlocks.Dispose();
+        cloudRaw.Dispose();
+        foreach (var c in cloudHistory) c.Dispose();
+        calib.Dispose();
+        noise.Dispose();
         scatter.Dispose();
         sceneCopy.Dispose();
         maskCopy.Dispose();

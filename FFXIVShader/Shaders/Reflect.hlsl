@@ -10,13 +10,15 @@
 //  - strength follows Fresnel (faint looking straight down, strong at grazing angles).
 // Output: rgb = reflected colour, a = blend weight (composited in DX11 as scene*(1-a) + rgb*a).
 
-#define RS "CBV(b0), SRV(t0), DescriptorTable(SRV(t1, numDescriptors=4), UAV(u0)), " \
-           "SRV(t5), SRV(t6), SRV(t7), SRV(t8), SRV(t9), SRV(t10), SRV(t11), UAV(u1)"
+#define RS "CBV(b0), SRV(t0), DescriptorTable(SRV(t1, numDescriptors=4), UAV(u0), SRV(t12)), " \
+           "SRV(t5), SRV(t6), SRV(t7), SRV(t8), SRV(t9), SRV(t10), SRV(t11), UAV(u1), " \
+           "SRV(t13), SRV(t14), SRV(t15), UAV(u11)"
 
 #include "RtCommon.hlsli"
 
 static const uint FlagForceTraced = 1;
 static const uint FlagAutoMatch = 2;
+static const uint FlagCharacter = 8;   // the character is in the scene: detect it by ray, learn its colours
 
 cbuffer Params : register(b0)
 {
@@ -35,6 +37,7 @@ Texture2D<float> GameDistance : register(t1);   // distance from the camera alon
 Texture2D<float4> Normals : register(t2);       // gBuffers[4]: world-space normal * 0.5 + 0.5
 Texture2D<float4> Scene : register(t3);         // the game's HDR scene colour (before bloom)
 Texture2D<float4> SunInfo : register(t4);       // 1x1: xyz = direction to the sun (world), w = 1 if known
+Texture2D<float4> Albedo : register(t12);       // gBuffers[2]: surface colour (sRGB-encoded)
 StructuredBuffer<GpuLight> Lights : register(t11);
 RWTexture2D<float4> Output : register(u0);
 RWByteAddressBuffer Stats : register(u1);       // [0] sum game luma, [4] sum our luma (x1024), [8] count, [12] scale (float)
@@ -56,10 +59,22 @@ void main(uint2 id : SV_DispatchThreadID)
     Output[id] = 0;
 
     float dist = GameDistance[id];
-    if (dist < 0 || dist > SkyDistance) return;                   // character or sky: no reflection
+    if (dist > SkyDistance) return;                               // sky: no reflection
+    float3 dir = ViewRayWorld((id + 0.5) / float2(Width, Height));
+
+    // Characters don't get reflections on themselves (hair, skin). Detect by the mask and, more
+    // reliably, by tracing our posed character; sample its colours while at it (every 4th pixel).
+    bool character = dist < 0;
+    dist = abs(dist);
+    uint mesh;
+    if ((Flags & FlagCharacter) != 0 && CharacterPixel(InvView3.xyz, dir, dist, mesh))
+    {
+        character = true;
+        if ((id.x % 4) == 0 && (id.y % 4) == 0) LearnCharacterColour(mesh, Albedo[id].rgb);
+    }
+    if (character) return;
 
     float3 n = normalize(Normals[id].rgb * 2 - 1);
-    float3 dir = ViewRayWorld((id + 0.5) / float2(Width, Height));
     float3 pos = InvView3.xyz + dir * dist;
 
     float mask = FloorsOnly > 0.5 ? smoothstep(0.6, 0.9, n.y) : 1;

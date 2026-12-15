@@ -172,6 +172,7 @@ public sealed class DebugWindow : Window
         ImGui.SetNextItemWidth(w);
         ImGui.SliderInt("Smoothing (frames)##gi", ref s.MaxHistory, 1, 128);
         SaveWhenDone(cfg);
+        DrawCharacterToggle("gi");
         if (ImGui.TreeNode("Lighting of hidden surfaces##gi"))
         {
             Slider("Sky##gi", ref s.SkyBrightness, 0f, 3f, w, cfg);
@@ -212,10 +213,23 @@ public sealed class DebugWindow : Window
         ImGui.Checkbox("Debug: ray-traced shading everywhere (ignore the game's on-screen colours)##refl", ref s.ForceTraced);
         ImGui.TextDisabled($"Local lights nearby: {plugin.Reflection.Lights.Lights.Length} (of {plugin.Reflection.Lights.SceneLightCount} in the scene)");
         Slider("Ray length##refl", ref s.MaxDistance, 20f, 1000f, w, cfg);
+        DrawCharacterToggle("refl");
         if (ImGui.Button("Recapture world##refl")) plugin.RayTest.Capture.Requested = true;
         ImGui.SameLine();
         ImGui.TextDisabled("(captured automatically on enable and zone change; recapture after walking far)");
         ImGui.TextWrapped(plugin.RayTest.Capture.Status);
+    }
+
+    private void DrawCharacterToggle(string id)
+    {
+        var on = plugin.RayTest.IncludeCharacter;
+        if (ImGui.Checkbox($"Include my character (reflections, GI, shadows)##{id}", ref on))
+        {
+            plugin.RayTest.IncludeCharacter = on;
+            plugin.Configuration.RtCharacter = on;
+            plugin.Configuration.Save();
+        }
+        ImGui.TextDisabled(plugin.RayTest.CharacterStatus);
     }
 
     private void DrawVolumetric()
@@ -246,6 +260,59 @@ public sealed class DebugWindow : Window
                 vol.Settings = s;
                 cfg.Save();
             }
+        }
+
+        ImGui.SetNextItemOpen(true, ImGuiCond.Once);
+        if (ImGui.TreeNode("Sky & volumetric clouds##vol"))
+        {
+            if (ImGui.Checkbox("Volumetric clouds##vol", ref s.CloudsEnabled)) cfg.Save();
+            ImGui.SameLine();
+            if (ImGui.Checkbox("Physical sky (daytime)##vol", ref s.SkyEnabled)) cfg.Save();
+            ImGui.TextDisabled("Clouds and sky need the sun (outdoors). The first second after loading builds the cloud noise.");
+            ImGui.Text("Weather:");
+            foreach (var (name, cov, dens, thick, sh) in new[]
+                     {
+                         ("Clear", 0.15f, 0.02f, 400f, 0.3f), ("Fair", 0.42f, 0.03f, 600f, 0.5f),
+                         ("Dramatic", 0.58f, 0.045f, 1100f, 0.65f), ("Overcast", 0.9f, 0.05f, 900f, 0.75f),
+                     })
+            {
+                ImGui.SameLine();
+                if (ImGui.Button(name + "##clouds"))
+                {
+                    s.CloudsEnabled = true;
+                    s.CloudCoverage = cov; s.CloudDensity = dens; s.CloudThickness = thick; s.CloudShadow = sh;
+                    cfg.Save();
+                }
+            }
+            Slider("Coverage##cl", ref s.CloudCoverage, 0f, 1f, w, cfg);
+            ImGui.SetNextItemWidth(w);
+            ImGui.SliderFloat("Thickness inside clouds##cl", ref s.CloudDensity, 0.002f, 0.2f, "%.3f", ImGuiSliderFlags.Logarithmic);
+            SaveWhenDone(cfg);
+            Slider("Cloud base (above camera)##cl", ref s.CloudBottom, -200f, 2000f, w, cfg);
+            Slider("Layer depth##cl", ref s.CloudThickness, 100f, 2500f, w, cfg);
+            Slider("Cloud size##cl", ref s.CloudScale, 500f, 10000f, w, cfg);
+            Slider("Sunlight on clouds##cl", ref s.CloudSunLight, 0f, 4f, w, cfg);
+            Slider("Skylight on clouds##cl", ref s.CloudAmbient, 0f, 3f, w, cfg);
+            Slider("Cloud shadows on the ground##cl", ref s.CloudShadow, 0f, 1f, w, cfg);
+            ImGui.SetNextItemWidth(w);
+            ImGui.SliderFloat("God-ray haze (air below the clouds)##cl", ref s.RayHaze, 0f, 0.002f, "%.5f", ImGuiSliderFlags.Logarithmic);
+            SaveWhenDone(cfg);
+            Slider("God-ray brightness##cl", ref s.SunRays, 0f, 5f, w, cfg);
+            Slider("God-ray haze height##cl", ref s.RayHazeHeight, 100f, 4000f, w, cfg);
+            Slider("Fade towards the horizon##cl", ref s.CloudFade, 2000f, 40000f, w, cfg);
+            Slider("Wind speed##cl", ref s.WindSpeed, 0f, 100f, w, cfg);
+            Slider("Wind direction##cl", ref s.WindDirection, 0f, 360f, w, cfg);
+            ImGui.SetNextItemWidth(w);
+            ImGui.SliderInt("Cloud quality (steps)##cl", ref s.CloudSteps, 16, 192);
+            SaveWhenDone(cfg);
+            Slider("Our sky vs the game's##sky", ref s.SkyMix, 0f, 1f, w, cfg);
+            Slider("Sun disk##sky", ref s.SunDisk, 0f, 4f, w, cfg);
+            ImGui.TextWrapped("Finding the real sun: point the camera straight at the sun or moon (in the exact middle of the " +
+                              "screen), then save. Do it a few times at different in-game times.");
+            if (ImGui.Button("Save sky data (camera on the sun/moon)##sky")) plugin.SkyDump.Requested = true;
+            ImGui.SameLine();
+            ImGui.TextDisabled(plugin.SkyDump.Status);
+            ImGui.TreePop();
         }
 
         if (ImGui.TreeNode("Haze##vol"))
@@ -444,6 +511,15 @@ public sealed class DebugWindow : Window
         if (ImGui.Button("Place cube 6 m in front of the camera")) rt.PlaceRequested = true;
         ImGui.TextWrapped($"DX12 device: {rt.BridgeInfo}");
         ImGui.TextWrapped($"Status: {rt.Status}");
+
+        ImGui.Separator();
+        ImGui.TextColored(new Vector4(1f, 0.85f, 0.5f, 1f), "Characters");
+        DrawCharacterToggle("dx12");
+        ImGui.TextDisabled("Check it with the world depth check below: your character should turn grey (= matches the game).");
+        ImGui.TextWrapped("Analysis dump: saves your character's models, skeleton pose and this frame's depth for offline checks.");
+        if (ImGui.Button("Save character data for analysis")) plugin.CharacterDump.Requested = true;
+        ImGui.SameLine();
+        ImGui.TextDisabled(plugin.CharacterDump.Status);
 
         ImGui.Separator();
         ImGui.TextColored(new Vector4(1f, 0.85f, 0.5f, 1f), "World capture");

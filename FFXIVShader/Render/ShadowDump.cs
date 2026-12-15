@@ -20,20 +20,32 @@ public sealed unsafe class ShadowDump
 {
     public volatile bool Requested;
     public string Status { get; private set; } = "";
+    public bool HasPending => pending.Count > 0;
 
     private readonly string outRoot;
     private readonly List<(string File, nint Staging, bool IsBuffer)> pending = new();
     private string meta = "";
 
-    public ShadowDump(string outRoot) => this.outRoot = outRoot;
+    private readonly string prefix;
+    private string metaFile = "info.txt";
+    private (string File, string Text)[] extras = Array.Empty<(string, string)>();
+
+    public ShadowDump(string outRoot, string prefix = "shadowdump")
+    {
+        this.outRoot = outRoot;
+        this.prefix = prefix;
+    }
 
     /// <summary>Render thread: queue GPU copies. Textures and buffers are raw D3D pointers.</summary>
     public void Queue(ID3D11DeviceContext* ctx, ID3D11Device* device,
-                      (string File, nint Texture)[] textures, (string File, nint Buffer)[] buffers, string metaText)
+                      (string File, nint Texture)[] textures, (string File, nint Buffer)[] buffers, string metaText,
+                      string metaFileName = "info.txt", (string File, string Text)[]? extraFiles = null)
     {
         Requested = false;
         Release();
         meta = metaText;
+        metaFile = metaFileName;
+        extras = extraFiles ?? Array.Empty<(string, string)>();
         foreach (var (file, texPtr) in textures)
         {
             if (texPtr == 0) continue;
@@ -104,8 +116,9 @@ public sealed unsafe class ShadowDump
         }
         finally { Release(); }
 
-        var dir = Path.Combine(outRoot, $"shadowdump-{DateTime.Now:yyyyMMdd-HHmmss}");
-        files.Add(("info.txt", Encoding.ASCII.GetBytes(info.ToString())));
+        var dir = Path.Combine(outRoot, $"{prefix}-{DateTime.Now:yyyyMMdd-HHmmss}");
+        files.Add((metaFile, Encoding.UTF8.GetBytes(info.ToString())));
+        foreach (var (name, text) in extras) files.Add((name, Encoding.UTF8.GetBytes(text)));
         Task.Run(() =>
         {
             try

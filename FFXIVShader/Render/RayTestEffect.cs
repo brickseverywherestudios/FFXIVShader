@@ -58,6 +58,22 @@ public sealed unsafe class RayTestEffect : IDisposable
     private Dx12Bridge? bridge;
     private bool broken, appliedThisFrame;
 
+    // ---- Per-frame scene: the captured world plus the posed character (see PrepareFrame).
+    /// <summary>Put the local player's character into the ray-traced scene.</summary>
+    public volatile bool IncludeCharacter = true;
+    public CharacterScene Characters { get; } = new();
+    public string CharacterStatus => IncludeCharacter ? Characters.Status : "Off.";
+    private bool preparedThisFrame;
+    /// <summary>True when this frame's scene TLAS includes the character (valid after PrepareFrame).</summary>
+    public bool CharacterInScene { get; private set; }
+    private ulong sceneTlas;
+    private WorldAccel? frameWorld;
+    private ID3D12Resource* frameTlas, frameScratch, frameInstances;
+    private byte* frameInstancesMapped;
+    private int frameInstanceCount;
+    private ID3D12RootSignature* resolveRootSignature;
+    private ID3D12PipelineState* resolvePipeline;
+
     // DX12 objects
     private ID3D12RootSignature* rootSignature;
     private ID3D12PipelineState* pipeline;
@@ -121,7 +137,104 @@ float4 PSMain(VsOut i) : SV_Target { return Traced.SampleLevel(PointSamp, i.uv, 
         }
     }
 
-    public void OnPresent() => appliedThisFrame = false;
+    public void OnPresent()
+    {
+        appliedThisFrame = false;
+        preparedThisFrame = false;
+        Characters.EndFrame();
+    }
+
+    /// <summary>
+    /// Render thread, right after <see cref="Dx12Bridge.Begin"/> and before the caller sets its own root
+    /// signature: once per frame, pose the character, rebuild its BLAS and a TLAS of world + character,
+    /// and fold last frame's colour samples into the character's learned colours. Returns the TLAS
+    /// address to trace this frame (the static world TLAS if there is no character), or 0 without a world.
+    /// </summary>
+    public ulong PrepareFrame(ID3D12GraphicsCommandList4* list)
+    {
+        if (world?.Tlas == null) return 0;
+        if (preparedThisFrame) return sceneTlas;
+        preparedThisFrame = true;
+        CharacterInScene = false;
+        sceneTlas = world.Tlas->GetGPUVirtualAddress();
+        if (!IncludeCharacter) return sceneTlas;
+
+        // Learned character colours: clear after a gear change, else average in last frame's samples.
+        Span<ulong> addr = stackalloc ulong[4];
+        Characters.GetAddresses(addr);
+        var constants = stackalloc uint[4] { Characters.ConsumeAlbedoReset() ? 1u : 0u, 0, 0, 0 };
+        list->SetComputeRootSignature(resolveRootSignature);
+        list->SetPipelineState(resolvePipeline);
+        list->SetComputeRoot32BitConstants(0, 4, constants, 0);
+        list->SetComputeRootUnorderedAccessView(1, addr[3]);
+        list->Dispatch((CharacterScene.MaxMeshes + 63) / 64, 1, 1);
+        var all = new D3D12_RESOURCE_BARRIER { Type = D3D12_RESOURCE_BARRIER_TYPE.D3D12_RESOURCE_BARRIER_TYPE_UAV };
+        list->ResourceBarrier(1, &all);
+
+        if (!Characters.Record(list, out var character)) return sceneTlas;
+
+        // TLAS = every world instance + the character, rebuilt every frame (cheap next to tracing).
+        var count = world.Instances.Length + 1;
+        if (frameWorld != world || frameInstanceCount != count) CreateFrameTlas(world, count);
+        var dst = (D3D12_RAYTRACING_INSTANCE_DESC*)(frameInstancesMapped + (long)Characters.Slot * count * sizeof(D3D12_RAYTRACING_INSTANCE_DESC));
+        fixed (D3D12_RAYTRACING_INSTANCE_DESC* src = world.Instances)
+            Buffer.MemoryCopy(src, dst, (long)count * sizeof(D3D12_RAYTRACING_INSTANCE_DESC), (long)(count - 1) * sizeof(D3D12_RAYTRACING_INSTANCE_DESC));
+        dst[count - 1] = character;
+        var inputs = FrameTlasInputs(count);
+        inputs.InstanceDescs = frameInstances->GetGPUVirtualAddress() + (ulong)((long)Characters.Slot * count * sizeof(D3D12_RAYTRACING_INSTANCE_DESC));
+        var build = new D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC
+        {
+            DestAccelerationStructureData = frameTlas->GetGPUVirtualAddress(),
+            Inputs = inputs,
+            ScratchAccelerationStructureData = frameScratch->GetGPUVirtualAddress(),
+        };
+        list->BuildRaytracingAccelerationStructure(&build, 0, null);
+        list->ResourceBarrier(1, &all);
+        sceneTlas = frameTlas->GetGPUVirtualAddress();
+        CharacterInScene = true;
+        return sceneTlas;
+    }
+
+    /// <summary>GPU addresses for the character buffers: t13, t14, t15 (root SRVs) and u11 (root UAV).</summary>
+    public void GetCharacterAddresses(Span<ulong> a) => Characters.GetAddresses(a);
+
+    private static D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS FrameTlasInputs(int count) => new()
+    {
+        Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+        Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
+        NumDescs = (uint)count,
+        DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY,
+    };
+
+    private void CreateFrameTlas(WorldAccel w, int count)
+    {
+        bridge!.WaitIdle();
+        ReleaseFrameTlas();
+        var inputs = FrameTlasInputs(count);
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO info;
+        bridge.Device->GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &info);
+        frameTlas = bridge.CreateBuffer(info.ResultDataMaxSizeInBytes, D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+        frameScratch = bridge.CreateBuffer(Math.Max(info.ScratchDataSizeInBytes, 256), D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        frameInstances = bridge.CreateBuffer((ulong)((long)count * sizeof(D3D12_RAYTRACING_INSTANCE_DESC) * Dx12Bridge.SlotCount),
+            D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+        void* mapped;
+        Check(frameInstances->Map(0, null, &mapped), "Map(frame instances)");
+        frameInstancesMapped = (byte*)mapped;
+        frameWorld = w;
+        frameInstanceCount = count;
+    }
+
+    private void ReleaseFrameTlas()
+    {
+        D3DUtil.Release(ref frameTlas);
+        D3DUtil.Release(ref frameScratch);
+        D3DUtil.Release(ref frameInstances); // releasing also unmaps
+        frameInstancesMapped = null;
+        frameWorld = null;
+        frameInstanceCount = 0;
+    }
 
     /// <summary>The DX12 device, shared with other ray-traced effects (null until first use).</summary>
     public Dx12Bridge? Bridge => bridge;
@@ -139,6 +252,7 @@ float4 PSMain(VsOut i) : SV_Target { return Traced.SampleLevel(PointSamp, i.uv, 
             if (!bridge.Ready) { broken = true; Status = "DX12 bridge failed: " + bridge.Error; return false; }
             CreatePipeline();
             CreateGeometry();
+            Characters.Init(bridge);
             return true;
         }
         catch (Exception e)
@@ -202,6 +316,7 @@ float4 PSMain(VsOut i) : SV_Target { return Traced.SampleLevel(PointSamp, i.uv, 
         // 2. DX12: (re)build acceleration structures if needed, trace, signal.
         if (tlasDirty) { bridge.WaitIdle(); WriteInstance(); }
         var list = bridge.Begin();
+        var scene = useWorld ? PrepareFrame(list) : 0;
         if (!blasBuilt) { BuildBlas(list); blasBuilt = true; }
         if (tlasDirty) { BuildTlas(list); tlasDirty = false; }
 
@@ -219,10 +334,15 @@ float4 PSMain(VsOut i) : SV_Target { return Traced.SampleLevel(PointSamp, i.uv, 
         var heaps = stackalloc ID3D12DescriptorHeap*[1] { heap };
         list->SetDescriptorHeaps(1, heaps);
         list->SetComputeRoot32BitConstants(0, 24, &cc, 0);
-        list->SetComputeRootShaderResourceView(1, useWorld ? world!.Tlas->GetGPUVirtualAddress() : tlas->GetGPUVirtualAddress());
+        list->SetComputeRootShaderResourceView(1, useWorld ? scene : tlas->GetGPUVirtualAddress());
         list->SetComputeRootDescriptorTable(2, heap->GetGPUDescriptorHandleForHeapStart());
         if (useWorld)
+        {
             for (var i = 0; i < 6; i++) list->SetComputeRootShaderResourceView((uint)(3 + i), world!.PoolAddresses[i]);
+            Span<ulong> chr = stackalloc ulong[4];
+            Characters.GetAddresses(chr);
+            for (var i = 0; i < 3; i++) list->SetComputeRootShaderResourceView((uint)(9 + i), chr[i]);
+        }
         list->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
         var done = bridge.Submit(ready);
 
@@ -286,6 +406,21 @@ float4 PSMain(VsOut i) : SV_Target { return Traced.SampleLevel(PointSamp, i.uv, 
             ID3D12PipelineState* pso;
             Check(device->CreateComputePipelineState(&psoDesc, __uuidof<ID3D12PipelineState>(), (void**)&pso), "CreateComputePipelineState(world)");
             worldPipeline = pso;
+        }
+        var resolveBytes = LoadShader("CharResolve.cso"); // folds samples into the character's learned colours
+        fixed (byte* p = resolveBytes)
+        {
+            ID3D12RootSignature* rrs;
+            Check(device->CreateRootSignature(0, p, (nuint)resolveBytes.Length, __uuidof<ID3D12RootSignature>(), (void**)&rrs), "CreateRootSignature(char resolve)");
+            resolveRootSignature = rrs;
+            var psoDesc = new D3D12_COMPUTE_PIPELINE_STATE_DESC
+            {
+                pRootSignature = resolveRootSignature,
+                CS = new D3D12_SHADER_BYTECODE { pShaderBytecode = p, BytecodeLength = (nuint)resolveBytes.Length },
+            };
+            ID3D12PipelineState* pso;
+            Check(device->CreateComputePipelineState(&psoDesc, __uuidof<ID3D12PipelineState>(), (void**)&pso), "CreateComputePipelineState(char resolve)");
+            resolvePipeline = pso;
         }
         var heapDesc = new D3D12_DESCRIPTOR_HEAP_DESC
         {
@@ -453,6 +588,10 @@ float4 PSMain(VsOut i) : SV_Target { return Traced.SampleLevel(PointSamp, i.uv, 
         D3DUtil.Release(ref pipeline);
         D3DUtil.Release(ref worldPipeline);
         D3DUtil.Release(ref worldRootSignature);
+        D3DUtil.Release(ref resolvePipeline);
+        D3DUtil.Release(ref resolveRootSignature);
+        ReleaseFrameTlas();
+        Characters.Dispose();
         world?.Dispose();
         D3DUtil.Release(ref rootSignature);
         distancePass.Dispose();

@@ -34,6 +34,8 @@ public sealed unsafe class WorldAccel : IDisposable
 {
     public ID3D12Resource* Tlas { get; private set; }
     public int InstanceCount { get; private set; }
+    /// <summary>The world's TLAS entries, kept so a per-frame TLAS can add the character to them.</summary>
+    public D3D12_RAYTRACING_INSTANCE_DESC[] Instances { get; private set; } = Array.Empty<D3D12_RAYTRACING_INSTANCE_DESC>();
     public int BlasCount => blases.Count;
 
     /// <summary>GPU addresses for t5..t10: Indices, Uvs, Positions, Geoms, Materials, TexturePool.</summary>
@@ -192,6 +194,7 @@ public sealed unsafe class WorldAccel : IDisposable
             instances.Add(desc);
         }
         InstanceCount = instances.Count;
+        Instances = instances.ToArray();
 
         var instanceBuffer = Upload(MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(instances)));
         var tlasInputs = new D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS

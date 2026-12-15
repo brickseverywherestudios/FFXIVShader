@@ -17,7 +17,7 @@ namespace FFXIVShader.Render;
 /// onto the game texture, and the full state save/restore around the draw.
 ///
 /// Shader contract: write PSMain(VsOut i) (VsOut comes from D3DUtil.FullscreenVs);
-/// s0 = point/clamp sampler, s1 = linear/clamp sampler, b0 = the constants struct.
+/// s0 = point/clamp sampler, s1 = linear/clamp sampler, s2 = linear/wrap sampler (tiling noise), b0 = the constants struct.
 /// </summary>
 public sealed unsafe class FullscreenPass : IDisposable
 {
@@ -31,6 +31,7 @@ public sealed unsafe class FullscreenPass : IDisposable
     private ID3D11PixelShader* ps;
     private ID3D11SamplerState* pointSampler;
     private ID3D11SamplerState* linearSampler;
+    private ID3D11SamplerState* wrapSampler;
     private ID3D11RasterizerState* rasterizer;
     private ID3D11BlendState* blend;
     private ID3D11Buffer* constants;
@@ -142,6 +143,7 @@ public sealed unsafe class FullscreenPass : IDisposable
 
         pointSampler = CreateSampler(D3D11_FILTER_MIN_MAG_MIP_POINT);
         linearSampler = CreateSampler(D3D11_FILTER_MIN_MAG_MIP_LINEAR);
+        wrapSampler = CreateSampler(D3D11_FILTER_MIN_MAG_MIP_LINEAR, wrap: true);
 
         var rd = new D3D11_RASTERIZER_DESC { FillMode = D3D11_FILL_SOLID, CullMode = D3D11_CULL_NONE, DepthClipEnable = true };
         ID3D11RasterizerState* r;
@@ -165,14 +167,15 @@ public sealed unsafe class FullscreenPass : IDisposable
         constants = cb;
     }
 
-    private ID3D11SamplerState* CreateSampler(D3D11_FILTER filter)
+    private ID3D11SamplerState* CreateSampler(D3D11_FILTER filter, bool wrap = false)
     {
+        var mode = wrap ? D3D11_TEXTURE_ADDRESS_WRAP : D3D11_TEXTURE_ADDRESS_CLAMP;
         var sd = new D3D11_SAMPLER_DESC
         {
             Filter = filter,
-            AddressU = D3D11_TEXTURE_ADDRESS_CLAMP,
-            AddressV = D3D11_TEXTURE_ADDRESS_CLAMP,
-            AddressW = D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressU = mode,
+            AddressV = mode,
+            AddressW = mode,
             MaxLOD = float.MaxValue,
         };
         ID3D11SamplerState* s;
@@ -191,8 +194,8 @@ public sealed unsafe class FullscreenPass : IDisposable
     {
         if (!Ready) return false;
         if (target == null || target->D3D11Texture2D == null) { Error = "target missing"; return false; }
-        if (inputs.Length > 8) throw new ArgumentException("at most 8 inputs");
-        var srvs = stackalloc ID3D11ShaderResourceView*[8];
+        if (inputs.Length > 16) throw new ArgumentException("at most 16 inputs");
+        var srvs = stackalloc ID3D11ShaderResourceView*[16];
         for (var i = 0; i < inputs.Length; i++)
         {
             if (inputs[i] == 0) { Error = $"input t{i} missing"; return false; }
@@ -207,8 +210,8 @@ public sealed unsafe class FullscreenPass : IDisposable
     {
         if (!Ready) return false;
         if (target.Rtv == null) { Error = "own target missing"; return false; }
-        if (inputs.Length > 8) throw new ArgumentException("at most 8 inputs");
-        var srvs = stackalloc ID3D11ShaderResourceView*[8];
+        if (inputs.Length > 16) throw new ArgumentException("at most 16 inputs");
+        var srvs = stackalloc ID3D11ShaderResourceView*[16];
         for (var i = 0; i < inputs.Length; i++)
         {
             if (inputs[i] == 0) { Error = $"input t{i} missing"; return false; }
@@ -240,8 +243,8 @@ public sealed unsafe class FullscreenPass : IDisposable
             var cbCount = 1 + Math.Min(extraConstants.Length, 7);
             for (var i = 1; i < cbCount; i++) cbs[i] = (ID3D11Buffer*)extraConstants[i - 1];
             ctx->PSSetConstantBuffers(0, (uint)cbCount, cbs);
-            var samplers = stackalloc ID3D11SamplerState*[2] { pointSampler, linearSampler };
-            ctx->PSSetSamplers(0, 2, samplers);
+            var samplers = stackalloc ID3D11SamplerState*[3] { pointSampler, linearSampler, wrapSampler };
+            ctx->PSSetSamplers(0, 3, samplers);
 
             // Output first, with no depth buffer, so any game texture is free to be read below.
             var target0 = targetView;
@@ -292,6 +295,7 @@ public sealed unsafe class FullscreenPass : IDisposable
         D3DUtil.Release(ref blend);
         D3DUtil.Release(ref rasterizer);
         D3DUtil.Release(ref linearSampler);
+        D3DUtil.Release(ref wrapSampler);
         D3DUtil.Release(ref pointSampler);
         D3DUtil.Release(ref ps);
         D3DUtil.Release(ref vs);

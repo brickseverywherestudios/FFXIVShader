@@ -1,5 +1,7 @@
 // Shared ray-tracing data and helpers for the captured world (layout: Render/WorldAccel.cs).
-// Root signature slots: t0 = world TLAS (root SRV), t5..t10 = the pools below (root SRVs).
+// Root signature slots: t0 = scene TLAS (root SRV), t5..t10 = the pools below, t13..t15 = the character
+// (root SRVs). The character (Render/CharacterScene.cs) is one instance with mask 0x04 whose
+// InstanceContributionToHitGroupIndex is CharacterFlag; its vertices are this frame's skinned world positions.
 
 struct GeomInfo { uint IndexOffset; uint VertexOffset; int Material; uint Pad; };
 struct MaterialGpu
@@ -16,6 +18,16 @@ StructuredBuffer<float3> PoolPositions : register(t7);   // model space
 StructuredBuffer<GeomInfo> Geoms : register(t8);         // one per mesh
 StructuredBuffer<MaterialGpu> Materials : register(t9);
 ByteAddressBuffer TexturePool : register(t10);           // BGRA8 texels, every texture back to back
+StructuredBuffer<uint> CharIndices : register(t13);      // character triangles (indices into CharPositions)
+StructuredBuffer<float3> CharPositions : register(t14);  // character vertices this frame, world space
+StructuredBuffer<uint> CharMeshStart : register(t15);    // first index of each character mesh
+
+static const uint CharacterFlag = 0x800000;
+static const uint MaskCharacter = 0x04;
+static const uint MaskWorld = 0x03;
+
+// Character hits report Material = -2 - (character mesh index); see CharacterMesh().
+int CharacterMesh(int material) { return material <= -2 ? -2 - material : -1; }
 
 // The triangle a ray hit: instance contribution = first mesh of its model, geometry index = which mesh.
 struct TriangleRef { uint FirstGeom; uint GeomIndex; uint Primitive; float2 Bary; };
@@ -29,6 +41,16 @@ struct TriangleData
 
 TriangleData FetchTriangle(TriangleRef t)
 {
+    if ((t.FirstGeom & CharacterFlag) != 0)
+    {
+        uint b = CharMeshStart[t.GeomIndex] + t.Primitive * 3;
+        float3 c0 = CharPositions[CharIndices[b]], c1 = CharPositions[CharIndices[b + 1]], c2 = CharPositions[CharIndices[b + 2]];
+        TriangleData cd;
+        cd.Uv = 0;
+        cd.NormalObject = cross(c1 - c0, c2 - c0);   // identity instance transform: already world space
+        cd.Material = -2 - (int)t.GeomIndex;
+        return cd;
+    }
     GeomInfo g = Geoms[t.FirstGeom + t.GeomIndex];
     uint i0 = PoolIndices[g.IndexOffset + t.Primitive * 3 + 0] + g.VertexOffset;
     uint i1 = PoolIndices[g.IndexOffset + t.Primitive * 3 + 1] + g.VertexOffset;

@@ -283,6 +283,12 @@ public sealed unsafe class Dx12Bridge : IDisposable
     /// <summary>CPU wait for all submitted DX12 work (resizing, shutdown).</summary>
     public void WaitIdle() => WaitForValue(fenceValue);
 
+    /// <summary>The latest fence value issued (by either side); waiting for it waits for everything so far.</summary>
+    public ulong LatestValue => fenceValue;
+
+    /// <summary>CPU wait until the GPU passed <paramref name="value"/>.</summary>
+    public void WaitFor(ulong value) => WaitForValue(value);
+
     private void WaitForValue(ulong value)
     {
         if (value == 0 || fence12 == null || fence12->GetCompletedValue() >= value) return;
