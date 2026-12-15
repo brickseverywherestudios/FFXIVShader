@@ -1,0 +1,135 @@
+name: Release
+
+# Builds the plugin, publishes it as a GitHub Release, and updates repo.json so that
+# Dalamud's "Custom Plugin Repositories" link offers the new version in game.
+#
+# How to run it: on GitHub, open the Actions tab, pick "Release" on the left,
+# click "Run workflow", type a new version number (for example 0.0.2) and press the
+# green "Run workflow" button. Every release needs a higher number than the last one.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "New version number, e.g. 0.0.2 (must be higher than the last release)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+    - name: Check the version number
+      id: ver
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+      run: |
+        $v = $env:INPUT_VERSION.Trim().TrimStart('v', 'V')
+        if ($v -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') {
+          throw "Version '$v' is not a number like 0.0.2 or 0.0.2.0"
+        }
+        $parts = $v.Split('.')
+        if ($parts.Count -eq 3) { $v = "$v.0" }
+        "version=$v" >> $env:GITHUB_OUTPUT
+        "tag=v$v" >> $env:GITHUB_OUTPUT
+
+    - name: Checkout
+      uses: actions/checkout@v5
+      with:
+        ref: ${{ github.event.repository.default_branch }}
+
+    - name: Make sure this version is new
+      env:
+        NEW_VERSION: ${{ steps.ver.outputs.version }}
+      run: |
+        if (Test-Path repo.json) {
+          $old = (Get-Content repo.json -Raw | ConvertFrom-Json)[0].AssemblyVersion
+          if ($old -and ([version]$env:NEW_VERSION -le [version]$old)) {
+            throw "Version $env:NEW_VERSION is not higher than the current release $old. Pick a higher number."
+          }
+        }
+
+    - name: Install .NET
+      uses: actions/setup-dotnet@v5
+      with:
+        dotnet-version: 10.0.x
+
+    - name: Download Dalamud
+      run: |
+        Invoke-WebRequest -Uri https://goatcorp.github.io/dalamud-distrib/latest.zip -OutFile dalamud.zip
+        Expand-Archive -Force dalamud.zip "$env:AppData\XIVLauncher\addon\Hooks\dev"
+
+    - name: Build
+      run: dotnet build --configuration Release -p:Version=${{ steps.ver.outputs.version }}
+
+    - name: Find the plugin zip and its manifest
+      id: pkg
+      run: |
+        $zip = Get-ChildItem -Path FFXIVShader\bin -Recurse -Filter latest.zip | Select-Object -First 1
+        if (-not $zip) { throw "The build did not produce latest.zip" }
+        $tmp = Join-Path $env:RUNNER_TEMP manifest
+        Expand-Archive -Force $zip.FullName $tmp
+        $manifest = Join-Path $tmp FFXIVShader.json
+        if (-not (Test-Path $manifest)) { throw "latest.zip has no FFXIVShader.json manifest" }
+        Get-ChildItem $tmp | Format-Table Name, Length
+        "zip=$($zip.FullName)" >> $env:GITHUB_OUTPUT
+        "manifest=$manifest" >> $env:GITHUB_OUTPUT
+
+    - name: Publish the GitHub Release
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TAG: ${{ steps.ver.outputs.tag }}
+        ZIP: ${{ steps.pkg.outputs.zip }}
+      run: |
+        gh release create $env:TAG "$env:ZIP#latest.zip" --title $env:TAG --notes "FFXIV Shader $env:TAG" --target "${{ github.event.repository.default_branch }}"
+
+    - name: Write repo.json
+      env:
+        MANIFEST: ${{ steps.pkg.outputs.manifest }}
+        TAG: ${{ steps.ver.outputs.tag }}
+        REPO: ${{ github.repository }}
+      run: |
+        $m = Get-Content $env:MANIFEST -Raw | ConvertFrom-Json
+        $url = "https://github.com/$env:REPO/releases/download/$env:TAG/latest.zip"
+        $entry = [ordered]@{
+          Author              = $m.Author
+          Name                = $m.Name
+          InternalName        = $m.InternalName
+          AssemblyVersion     = $m.AssemblyVersion
+          Punchline           = $m.Punchline
+          Description         = $m.Description
+          RepoUrl             = $m.RepoUrl
+          Tags                = $m.Tags
+          ApplicableVersion   = 'any'
+          DalamudApiLevel     = $m.DalamudApiLevel
+          IsHide              = $false
+          IsTestingExclusive  = $false
+          LastUpdate          = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+          DownloadLinkInstall = $url
+          DownloadLinkUpdate  = $url
+          DownloadLinkTesting = $url
+        }
+        # Dalamud expects a JSON array, even with one plugin.
+        ConvertTo-Json -InputObject @($entry) -Depth 5 | Set-Content repo.json -Encoding utf8NoBOM
+        Get-Content repo.json
+
+    - name: Commit repo.json
+      env:
+        TAG: ${{ steps.ver.outputs.tag }}
+      run: |
+        git config user.name "github-actions[bot]"
+        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+        git add repo.json
+        git commit -m "Release $env:TAG: update repo.json"
+        git push
