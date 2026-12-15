@@ -4,9 +4,12 @@ A Dalamud plugin that injects custom shader passes into FFXIV's own DX11 frame: 
 native UI, and ideally before the game's tonemapping. It does not post-process the final image
 the way ReShade does.
 
-## Status: Milestone 1, step 1 (reconnaissance)
+## Status: Milestone 1 done (hook layer proven in game)
 
-This build **draws nothing and changes nothing**. It only observes the renderer:
+Everything below is diagnostic, plus one opt-in test effect (snow on upward-facing surfaces,
+drawn before the UI; off by default, in the **Effects** tab). Findings: [docs/findings.md](docs/findings.md).
+
+The reconnaissance tools:
 
 - **Render targets**: every texture the game's `RenderTargetManager` owns, with size, game format,
   real DXGI format and bind flags (G-buffers, depth, `ToneAdjustSource`, back buffer, ...).
@@ -45,5 +48,10 @@ one (for example `0.0.2`) and run it. It builds the plugin, creates a GitHub Rel
 - `/fxshader` toggles the debug window.
 - `/fxshader capture` (or the button in the window) records one frame. The file is written to
   `%APPDATA%\XIVLauncher\pluginConfigs\FFXIVShader\captures\`.
+
+- The **Texture viewer** tab shows any of the game's render targets live (end-of-frame contents),
+  converted through a small shader: single channels, brightness scaling for HDR, depth as distance
+  (reversed-Z), or signed values (for normals). It is also our first D3D11 pass in the game, run
+  inside a full state save/restore ([StateBlock.cs](FFXIVShader/Render/StateBlock.cs)).
 
 Turn DLSS/FSR off (Graphics Settings > dynamic resolution and upscaling) while doing reconnaissance.

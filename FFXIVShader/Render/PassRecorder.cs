@@ -47,6 +47,14 @@ public sealed unsafe class PassRecorder : IDisposable
     public long FramesSeen { get; private set; }
     public int RenderThreadId { get; private set; }
 
+    public delegate void SetTargetCallback(RenderCommandSetTarget* cmd);
+
+    /// <summary>Called on the render thread for every target switch, BEFORE the game performs it.</summary>
+    public SetTargetCallback? BeforeSetTarget { get; set; }
+
+    /// <summary>Called on the render thread at the start of each Present, before the frame is shown.</summary>
+    public Action? BeforePresent { get; set; }
+
     public string HookStatus { get; }
     public string CaptureStatus { get; private set; } = "No capture yet.";
     public string? LastCapturePath { get; private set; }
@@ -110,6 +118,8 @@ public sealed unsafe class PassRecorder : IDisposable
             try { RecordSetTarget(cmd); }
             catch (Exception e) { events.Add($"!! record error: {e.Message}"); }
         }
+        try { BeforeSetTarget?.Invoke(cmd); }
+        catch (Exception e) { Plugin.Log.Error(e, "BeforeSetTarget callback"); }
         setTargetHook!.Original(ctx, cmd);
     }
 
@@ -150,6 +160,8 @@ public sealed unsafe class PassRecorder : IDisposable
             state = State.Idle;
             Plugin.Log.Error(e, "PassRecorder present detour");
         }
+        try { BeforePresent?.Invoke(); }
+        catch (Exception e) { Plugin.Log.Error(e, "BeforePresent callback"); }
         presentHook!.Original(swapChain);
     }
 

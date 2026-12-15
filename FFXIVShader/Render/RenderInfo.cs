@@ -80,6 +80,31 @@ public static unsafe class RenderInfo
         return map;
     }
 
+    /// <summary>A texture the viewer can show: offset inside RenderTargetManager, name, description.</summary>
+    public readonly record struct ViewableTarget(int Offset, string Name, string Description);
+
+    /// <summary>
+    /// Unique RenderTargetManager textures that a float shader can read: plain 2D, not multisampled,
+    /// has a shader view, not an integer format.
+    /// </summary>
+    public static List<ViewableTarget> ListViewable()
+    {
+        var list = new List<ViewableTarget>();
+        var rtm = RenderTargetManager.Instance();
+        if (rtm == null) return list;
+        var seen = new HashSet<nint>();
+        foreach (var slot in Slots)
+        {
+            var tex = *(Texture**)((byte*)rtm + slot.Offset);
+            if (tex == null || tex->D3D11ShaderResourceView == null || !seen.Add((nint)tex)) continue;
+            if (!TryGetD3DDesc(tex, out var d)) continue;
+            if (d.ArraySize != 1 || d.SampleCount != 1 || (d.BindFlags & 0x8) == 0) continue;
+            if (d.Format is 42 or 57 or 62) continue; // R32_UINT, R16_UINT, R8_UINT
+            list.Add(new ViewableTarget(slot.Offset, slot.Name, Describe(tex)));
+        }
+        return list;
+    }
+
     public static bool TryGetD3DDesc(Texture* tex, out D3D11Texture2DDesc desc)
     {
         desc = default;

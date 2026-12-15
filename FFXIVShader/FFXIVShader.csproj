@@ -11,4 +11,9 @@
     <Tags>graphics;shader;experimental</Tags>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
+
+  <ItemGroup>
+    <!-- D3D11 bindings. Shipped with Dalamud, so not copied to our output. -->
+    <Reference Include="TerraFX.Interop.Windows" Private="false" />
+  </ItemGroup>
 </Project>

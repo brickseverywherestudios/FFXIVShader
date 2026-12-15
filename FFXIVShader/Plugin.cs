@@ -20,6 +20,8 @@ public sealed class Plugin : IDalamudPlugin
 
     public Configuration Configuration { get; }
     public PassRecorder Recorder { get; }
+    public TextureViewer Viewer { get; }
+    public TestEffect TestEffect { get; }
 
     private readonly WindowSystem windowSystem = new("FFXIVShader");
     private readonly DebugWindow debugWindow;
@@ -33,6 +35,14 @@ public sealed class Plugin : IDalamudPlugin
         Configuration = PluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
 
         Recorder = new PassRecorder(PluginInterface.GetPluginConfigDirectory());
+        Viewer = new TextureViewer();
+        TestEffect = new TestEffect();
+        unsafe { Recorder.BeforeSetTarget = cmd => TestEffect.OnSetTarget(cmd); }
+        Recorder.BeforePresent = () =>
+        {
+            TestEffect.OnPresent();
+            Viewer.Render();
+        };
 
         debugWindow = new DebugWindow(this);
         windowSystem.AddWindow(debugWindow);
@@ -66,7 +76,12 @@ public sealed class Plugin : IDalamudPlugin
         windowSystem.RemoveAllWindows();
 
         CommandManager.RemoveHandler(CommandName);
+        // Unhook first so the render thread stops calling the viewer, then free its D3D objects.
+        Recorder.BeforePresent = null;
+        Recorder.BeforeSetTarget = null;
         Recorder.Dispose();
+        Viewer.Dispose();
+        TestEffect.Dispose();
     }
 
     private void OnCommand(string command, string args)
