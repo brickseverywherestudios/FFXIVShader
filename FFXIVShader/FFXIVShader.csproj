@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project Sdk="Dalamud.NET.Sdk/15.0.0">
+  <PropertyGroup>
+    <Version>0.0.1.0</Version>
+    <!-- Manifest fields (see https://github.com/goatcorp/DalamudPackager/blob/827d88dc/DalamudPackager/DalamudPackager.cs#L420) -->
+    <Author>brickseverywherestudios</Author>
+    <Name>FFXIV Shader</Name>
+    <Punchline>World-space shader effects injected into the game's own frame, before the UI.</Punchline>
+    <Description>Experimental. Milestone 1: render-pipeline reconnaissance (render targets, camera, pass order).</Description>
+    <RepoUrl>https://github.com/brickseverywherestudios/FFXIVShader</RepoUrl>
+    <Tags>graphics;shader;experimental</Tags>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+</Project>
