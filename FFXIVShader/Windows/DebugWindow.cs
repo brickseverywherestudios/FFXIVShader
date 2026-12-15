@@ -34,6 +34,8 @@ public sealed class DebugWindow : Window
         {
             if (tabs.Success)
             {
+                using (var tab = ImRaii.TabItem("Shader pack"))
+                    if (tab.Success) DrawShaderPack();
                 using (var tab = ImRaii.TabItem("Overview"))
                     if (tab.Success) DrawOverview();
                 using (var tab = ImRaii.TabItem("Effects"))
@@ -90,6 +92,186 @@ public sealed class DebugWindow : Window
         using var child = ImRaii.Child("report", Vector2.Zero, true, ImGuiWindowFlags.HorizontalScrollbar);
         if (child.Success)
             ImGui.TextUnformatted(report);
+    }
+
+    private void DrawShaderPack()
+    {
+        DrawVolumetric();
+        ImGui.Spacing();
+        ImGui.Separator();
+        ImGui.Spacing();
+        DrawAo();
+        ImGui.Spacing();
+        ImGui.Separator();
+        ImGui.Spacing();
+        DrawTone();
+    }
+
+    private void DrawVolumetric()
+    {
+        var cfg = plugin.Configuration;
+        var vol = plugin.Volumetric;
+        var s = cfg.Volumetric;
+        const float w = 280;
+
+        ImGui.TextColored(new Vector4(1f, 0.85f, 0.5f, 1f), "Volumetric light (god rays)");
+        ImGui.TextWrapped("Sunlight scattering in the air, blocked by the game's own sun shadows: light shafts and sunlit haze.");
+
+        if (ImGui.Checkbox("Enable##vol", ref s.Enabled)) cfg.Save();
+        ImGui.SameLine();
+        ImGui.TextDisabled($"{vol.Status}  (sun cascades last frame: {vol.Sun.CascadesLastFrame}/5)");
+
+        Slider("Intensity##vol", ref s.Intensity, 0f, 10f, w, cfg);
+        ImGui.SetNextItemWidth(w);
+        ImGui.SliderFloat("Haze density##vol", ref s.Density, 0.001f, 0.2f, "%.3f", ImGuiSliderFlags.Logarithmic);
+        SaveWhenDone(cfg);
+        Slider("Glow around the sun##vol", ref s.Anisotropy, 0f, 0.95f, w, cfg);
+        Slider("Max distance##vol", ref s.MaxDistance, 20f, 500f, w, cfg);
+        Slider("Ground hugging##vol", ref s.HeightFalloff, 0f, 0.3f, w, cfg);
+        ImGui.SetNextItemWidth(w);
+        ImGui.SliderInt("Steps (quality)##vol", ref s.Steps, 8, 64);
+        SaveWhenDone(cfg);
+        ImGui.SetNextItemWidth(w);
+        ImGui.ColorEdit3("Light colour##vol", ref s.Color);
+        SaveWhenDone(cfg);
+
+        if (ImGui.CollapsingHeader("Sun shadow check (calibration)"))
+        {
+            ImGui.TextWrapped("Left half: the game's own sun shadows. Right half: ours, red where they disagree. " +
+                              "Try the two toggles until the right half has (almost) no red.");
+            var check = vol.ShowShadowCheck;
+            if (ImGui.Checkbox("Show shadow check", ref check)) vol.ShowShadowCheck = check;
+            ImGui.SameLine();
+            ImGui.TextDisabled(vol.CheckStatus);
+            if (ImGui.Checkbox("Flip slice vertically", ref s.FlipSliceV)) cfg.Save();
+            if (ImGui.Checkbox("Reverse depth comparison", ref s.CompareGreater)) cfg.Save();
+            ImGui.SetNextItemWidth(w);
+            ImGui.SliderFloat("Shadow bias", ref s.ShadowBias, 0f, 0.01f, "%.5f", ImGuiSliderFlags.Logarithmic);
+            SaveWhenDone(cfg);
+        }
+    }
+
+    private void DrawAo()
+    {
+        var cfg = plugin.Configuration;
+        var ao = plugin.Ao;
+        var s = cfg.Ao;
+        const float w = 280;
+
+        ImGui.TextColored(new Vector4(1f, 0.85f, 0.5f, 1f), "Ambient occlusion");
+        ImGui.TextWrapped("Soft shadows where light can't easily reach: corners, under objects, where things meet the ground.");
+
+        if (ImGui.Checkbox("Enable##ao", ref s.Enabled)) cfg.Save();
+        ImGui.SameLine();
+        ImGui.TextDisabled(ao.Status);
+
+        var showOnly = ao.ShowAoOnly;
+        if (ImGui.Checkbox("Show AO only (debug: white = open, dark = occluded)", ref showOnly))
+            ao.ShowAoOnly = showOnly;
+
+        Slider("Strength##ao", ref s.Strength, 0f, 3f, w, cfg);
+        Slider("Radius (world units)##ao", ref s.Radius, 0.2f, 5f, w, cfg);
+        ImGui.SetNextItemWidth(w);
+        ImGui.SliderInt("Directions (quality)##ao", ref s.Directions, 2, 12);
+        SaveWhenDone(cfg);
+        ImGui.SetNextItemWidth(w);
+        ImGui.SliderInt("Steps (quality)##ao", ref s.Steps, 2, 12);
+        SaveWhenDone(cfg);
+        ImGui.SetNextItemWidth(w);
+        ImGui.Combo("Apply to##ao", ref s.Target, AoSettings.TargetNames, AoSettings.TargetNames.Length);
+        SaveWhenDone(cfg);
+    }
+
+    private void DrawTone()
+    {
+        var cfg = plugin.Configuration;
+        var tone = plugin.ToneMap;
+        var s = cfg.Tone;
+
+        ImGui.TextColored(new Vector4(1f, 0.85f, 0.5f, 1f), "Tonemapping & colour grading");
+        ImGui.TextWrapped("Replaces the game's own tonemap (how bright HDR light becomes screen colour). " +
+                          "Runs before the UI, so the UI keeps its normal colours.");
+        ImGui.Spacing();
+
+        var enabled = tone.Enabled;
+        if (ImGui.Checkbox("Enable", ref enabled))
+        {
+            tone.Enabled = enabled;
+            cfg.ToneEnabled = enabled;
+            cfg.Save();
+        }
+        ImGui.SameLine();
+        ImGui.TextDisabled(tone.Status);
+
+        var split = tone.Split > 0;
+        if (ImGui.Checkbox("Compare: left side = game's original", ref split))
+            tone.Split = split ? 0.5f : 0f;
+
+        if (ImGui.Button("Calibrate (record the game's own tonemap)"))
+        {
+            tone.Calibrator.Requested = true;
+            plugin.Recorder.Arm(); // same moment: also log which textures each pass reads
+        }
+        ImGui.SameLine();
+        ImGui.TextDisabled(tone.Calibrator.Status);
+
+        ImGui.Separator();
+        ImGui.Text("Preset:");
+        foreach (var (name, preset) in ToneSettings.Presets)
+        {
+            ImGui.SameLine();
+            if (ImGui.Button(name))
+            {
+                // Keep the mode: presets describe a look, not which pipeline to use.
+                var mode = s.Mode;
+                s = preset.Clone();
+                s.Mode = mode;
+                cfg.Tone = s;
+                tone.Settings = s;
+                cfg.Save();
+            }
+        }
+
+        ImGui.Spacing();
+        const float w = 280;
+        ImGui.SetNextItemWidth(w);
+        ImGui.Combo("Mode", ref s.Mode, ToneSettings.ModeNames, ToneSettings.ModeNames.Length);
+        SaveWhenDone(cfg);
+        if (s.Mode == 1)
+        {
+            ImGui.SetNextItemWidth(w);
+            ImGui.Combo("Tonemapper", ref s.Tonemapper, ToneSettings.TonemapperNames, ToneSettings.TonemapperNames.Length);
+            SaveWhenDone(cfg);
+            ImGui.TextDisabled("Exposure is manual in this mode: the game's auto-exposure isn't applied yet.");
+        }
+        Slider("Exposure (stops)", ref s.Exposure, -3f, 3f, w, cfg);
+        Slider("Contrast", ref s.Contrast, 0.5f, 2f, w, cfg);
+        Slider("Midtones", ref s.Midtones, 0.5f, 2f, w, cfg);
+        Slider("Saturation", ref s.Saturation, 0f, 2f, w, cfg);
+        Slider("Vibrance", ref s.Vibrance, -1f, 1f, w, cfg);
+        Slider("Temperature (cool / warm)", ref s.Temperature, -1f, 1f, w, cfg);
+        Slider("Tint (green / magenta)", ref s.Tint, -1f, 1f, w, cfg);
+        ImGui.SetNextItemWidth(w);
+        ImGui.ColorEdit3("Shadow tint (grey = none)", ref s.ShadowTint);
+        SaveWhenDone(cfg);
+        ImGui.SetNextItemWidth(w);
+        ImGui.ColorEdit3("Highlight tint (grey = none)", ref s.HighlightTint);
+        SaveWhenDone(cfg);
+        Slider("Vignette", ref s.Vignette, 0f, 1f, w, cfg);
+
+    }
+
+    private static void Slider(string label, ref float value, float min, float max, float width, Configuration cfg)
+    {
+        ImGui.SetNextItemWidth(width);
+        ImGui.SliderFloat(label, ref value, min, max, "%.2f");
+        SaveWhenDone(cfg);
+    }
+
+    /// <summary>Save once the user lets go of the control just edited (not on every drag step).</summary>
+    private static void SaveWhenDone(Configuration cfg)
+    {
+        if (ImGui.IsItemDeactivatedAfterEdit()) cfg.Save();
     }
 
     private void DrawEffects()

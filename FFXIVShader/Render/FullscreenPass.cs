@@ -1,0 +1,288 @@
+using System;
+using TerraFX.Interop.DirectX;
+using static TerraFX.Interop.DirectX.D3D_PRIMITIVE_TOPOLOGY;
+using static TerraFX.Interop.DirectX.D3D11_BIND_FLAG;
+using static TerraFX.Interop.DirectX.D3D11_CULL_MODE;
+using static TerraFX.Interop.DirectX.D3D11_FILL_MODE;
+using static TerraFX.Interop.DirectX.D3D11_FILTER;
+using static TerraFX.Interop.DirectX.D3D11_TEXTURE_ADDRESS_MODE;
+using static TerraFX.Interop.DirectX.D3D11_USAGE;
+using GameTexture = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Texture;
+
+namespace FFXIVShader.Render;
+
+/// <summary>
+/// One fullscreen pixel-shader pass drawn into one of the game's textures: the building block
+/// for every screen-space effect. Handles shaders, samplers, constants, our render-target view
+/// onto the game texture, and the full state save/restore around the draw.
+///
+/// Shader contract: write PSMain(VsOut i) (VsOut comes from D3DUtil.FullscreenVs);
+/// s0 = point/clamp sampler, s1 = linear/clamp sampler, b0 = the constants struct.
+/// </summary>
+public sealed unsafe class FullscreenPass : IDisposable
+{
+    public bool Ready { get; private set; }
+    public string? Error { get; private set; }
+
+    private readonly string name;
+    private ID3D11DeviceContext* ctx;
+    private ID3D11Device* device;
+    private ID3D11VertexShader* vs;
+    private ID3D11PixelShader* ps;
+    private ID3D11SamplerState* pointSampler;
+    private ID3D11SamplerState* linearSampler;
+    private ID3D11RasterizerState* rasterizer;
+    private ID3D11BlendState* blend;
+    private ID3D11Buffer* constants;
+    private readonly uint constantsSize;
+    private readonly StateBlock state = new();
+
+    private ID3D11Texture2D* rtvTexture; // compared only, not AddRef'd
+    private ID3D11RenderTargetView* rtv;
+
+    /// <param name="pixelShaderHlsl">Shader source without the vertex shader; it is appended.</param>
+    /// <param name="constantsSize">Size of the constants struct in bytes (multiple of 16).</param>
+    /// <param name="blendDesc">How the output combines with the target (see the helpers below).</param>
+    public FullscreenPass(string name, string pixelShaderHlsl, int constantsSize, D3D11_RENDER_TARGET_BLEND_DESC blendDesc)
+    {
+        this.name = name;
+        this.constantsSize = (uint)constantsSize;
+        try
+        {
+            Init(D3DUtil.FullscreenVs + pixelShaderHlsl, blendDesc);
+            Ready = true;
+        }
+        catch (Exception e)
+        {
+            Error = e.Message;
+            Plugin.Log.Error(e, $"{name}: init failed");
+        }
+    }
+
+    /// <summary>Replace colour channels outright, keep the target's alpha (the game may store data there).</summary>
+    public static D3D11_RENDER_TARGET_BLEND_DESC OverwriteRgb() => new()
+    {
+        BlendEnable = false,
+        RenderTargetWriteMask = (byte)(D3D11_COLOR_WRITE_ENABLE.D3D11_COLOR_WRITE_ENABLE_RED |
+                                       D3D11_COLOR_WRITE_ENABLE.D3D11_COLOR_WRITE_ENABLE_GREEN |
+                                       D3D11_COLOR_WRITE_ENABLE.D3D11_COLOR_WRITE_ENABLE_BLUE),
+    };
+
+    /// <summary>Blend the output's colour over the target by its alpha; keep the target's alpha.</summary>
+    public static D3D11_RENDER_TARGET_BLEND_DESC AlphaBlendRgb() => new()
+    {
+        BlendEnable = true,
+        SrcBlend = D3D11_BLEND.D3D11_BLEND_SRC_ALPHA,
+        DestBlend = D3D11_BLEND.D3D11_BLEND_INV_SRC_ALPHA,
+        BlendOp = D3D11_BLEND_OP.D3D11_BLEND_OP_ADD,
+        SrcBlendAlpha = D3D11_BLEND.D3D11_BLEND_ZERO,
+        DestBlendAlpha = D3D11_BLEND.D3D11_BLEND_ONE,
+        BlendOpAlpha = D3D11_BLEND_OP.D3D11_BLEND_OP_ADD,
+        RenderTargetWriteMask = (byte)D3D11_COLOR_WRITE_ENABLE.D3D11_COLOR_WRITE_ENABLE_ALL,
+    };
+
+    /// <summary>Multiply the target's colour by the output (dest * src); keep the target's alpha.</summary>
+    public static D3D11_RENDER_TARGET_BLEND_DESC MultiplyRgb() => new()
+    {
+        BlendEnable = true,
+        SrcBlend = D3D11_BLEND.D3D11_BLEND_ZERO,
+        DestBlend = D3D11_BLEND.D3D11_BLEND_SRC_COLOR,
+        BlendOp = D3D11_BLEND_OP.D3D11_BLEND_OP_ADD,
+        SrcBlendAlpha = D3D11_BLEND.D3D11_BLEND_ZERO,
+        DestBlendAlpha = D3D11_BLEND.D3D11_BLEND_ONE,
+        BlendOpAlpha = D3D11_BLEND_OP.D3D11_BLEND_OP_ADD,
+        RenderTargetWriteMask = (byte)(D3D11_COLOR_WRITE_ENABLE.D3D11_COLOR_WRITE_ENABLE_RED |
+                                       D3D11_COLOR_WRITE_ENABLE.D3D11_COLOR_WRITE_ENABLE_GREEN |
+                                       D3D11_COLOR_WRITE_ENABLE.D3D11_COLOR_WRITE_ENABLE_BLUE),
+    };
+
+    /// <summary>
+    /// Fog-style composite: target = target * src.a + src.rgb (src.a = how much of the scene
+    /// shows through, src.rgb = light added). Keeps the target's alpha.
+    /// </summary>
+    public static D3D11_RENDER_TARGET_BLEND_DESC TransmitAndAdd() => new()
+    {
+        BlendEnable = true,
+        SrcBlend = D3D11_BLEND.D3D11_BLEND_ONE,
+        DestBlend = D3D11_BLEND.D3D11_BLEND_SRC_ALPHA,
+        BlendOp = D3D11_BLEND_OP.D3D11_BLEND_OP_ADD,
+        SrcBlendAlpha = D3D11_BLEND.D3D11_BLEND_ZERO,
+        DestBlendAlpha = D3D11_BLEND.D3D11_BLEND_ONE,
+        BlendOpAlpha = D3D11_BLEND_OP.D3D11_BLEND_OP_ADD,
+        RenderTargetWriteMask = (byte)(D3D11_COLOR_WRITE_ENABLE.D3D11_COLOR_WRITE_ENABLE_RED |
+                                       D3D11_COLOR_WRITE_ENABLE.D3D11_COLOR_WRITE_ENABLE_GREEN |
+                                       D3D11_COLOR_WRITE_ENABLE.D3D11_COLOR_WRITE_ENABLE_BLUE),
+    };
+
+    /// <summary>Write everything (for our own intermediate textures).</summary>
+    public static D3D11_RENDER_TARGET_BLEND_DESC WriteAll() => new()
+    {
+        BlendEnable = false,
+        RenderTargetWriteMask = (byte)D3D11_COLOR_WRITE_ENABLE.D3D11_COLOR_WRITE_ENABLE_ALL,
+    };
+
+    private void Init(string hlsl, D3D11_RENDER_TARGET_BLEND_DESC blendDesc)
+    {
+        D3DUtil.GetGameDevice(out ctx, out device);
+        vs = D3DUtil.CreateVs(device, hlsl, "VSMain");
+        ps = D3DUtil.CreatePs(device, hlsl, "PSMain");
+
+        pointSampler = CreateSampler(D3D11_FILTER_MIN_MAG_MIP_POINT);
+        linearSampler = CreateSampler(D3D11_FILTER_MIN_MAG_MIP_LINEAR);
+
+        var rd = new D3D11_RASTERIZER_DESC { FillMode = D3D11_FILL_SOLID, CullMode = D3D11_CULL_NONE, DepthClipEnable = true };
+        ID3D11RasterizerState* r;
+        D3DUtil.Check(device->CreateRasterizerState(&rd, &r), "CreateRasterizerState");
+        rasterizer = r;
+
+        var bd = new D3D11_BLEND_DESC();
+        bd.RenderTarget[0] = blendDesc;
+        ID3D11BlendState* b;
+        D3DUtil.Check(device->CreateBlendState(&bd, &b), "CreateBlendState");
+        blend = b;
+
+        var cbd = new D3D11_BUFFER_DESC
+        {
+            ByteWidth = constantsSize,
+            Usage = D3D11_USAGE_DEFAULT,
+            BindFlags = (uint)D3D11_BIND_CONSTANT_BUFFER,
+        };
+        ID3D11Buffer* cb;
+        D3DUtil.Check(device->CreateBuffer(&cbd, null, &cb), "CreateBuffer");
+        constants = cb;
+    }
+
+    private ID3D11SamplerState* CreateSampler(D3D11_FILTER filter)
+    {
+        var sd = new D3D11_SAMPLER_DESC
+        {
+            Filter = filter,
+            AddressU = D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressV = D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressW = D3D11_TEXTURE_ADDRESS_CLAMP,
+            MaxLOD = float.MaxValue,
+        };
+        ID3D11SamplerState* s;
+        D3DUtil.Check(device->CreateSamplerState(&sd, &s), "CreateSamplerState");
+        return s;
+    }
+
+    /// <summary>The game texture's shader view, or 0. Use to build Draw's input list.</summary>
+    public static nint Srv(GameTexture* tex) => tex == null ? 0 : (nint)tex->D3D11ShaderResourceView;
+
+    /// <summary>
+    /// Draw into <paramref name="target"/> reading the given shader views (see <see cref="Srv"/>) as t0, t1, ...
+    /// Render thread only. Returns false (and sets Error) if something is missing.
+    /// </summary>
+    public bool Draw(GameTexture* target, ReadOnlySpan<nint> inputs, void* constantsData, ReadOnlySpan<nint> extraConstants = default)
+    {
+        if (!Ready) return false;
+        if (target == null || target->D3D11Texture2D == null) { Error = "target missing"; return false; }
+        if (inputs.Length > 8) throw new ArgumentException("at most 8 inputs");
+        var srvs = stackalloc ID3D11ShaderResourceView*[8];
+        for (var i = 0; i < inputs.Length; i++)
+        {
+            if (inputs[i] == 0) { Error = $"input t{i} missing"; return false; }
+            srvs[i] = (ID3D11ShaderResourceView*)inputs[i];
+        }
+        if (!EnsureRtv((ID3D11Texture2D*)target->D3D11Texture2D)) return false;
+        return DrawCore(rtv, target->ActualWidth, target->ActualHeight, srvs, inputs.Length, constantsData, extraConstants);
+    }
+
+    /// <summary>Draw into one of our own textures (see <see cref="OwnTexture"/>).</summary>
+    public bool Draw(OwnTexture target, ReadOnlySpan<nint> inputs, void* constantsData, ReadOnlySpan<nint> extraConstants = default)
+    {
+        if (!Ready) return false;
+        if (target.Rtv == null) { Error = "own target missing"; return false; }
+        if (inputs.Length > 8) throw new ArgumentException("at most 8 inputs");
+        var srvs = stackalloc ID3D11ShaderResourceView*[8];
+        for (var i = 0; i < inputs.Length; i++)
+        {
+            if (inputs[i] == 0) { Error = $"input t{i} missing"; return false; }
+            srvs[i] = (ID3D11ShaderResourceView*)inputs[i];
+        }
+        return DrawCore(target.Rtv, target.Width, target.Height, srvs, inputs.Length, constantsData, extraConstants);
+    }
+
+    private bool DrawCore(ID3D11RenderTargetView* targetView, uint width, uint height,
+                          ID3D11ShaderResourceView** srvs, int inputCount, void* constantsData,
+                          ReadOnlySpan<nint> extraConstants)
+    {
+        ctx->UpdateSubresource((ID3D11Resource*)constants, 0, null, constantsData, 0, 0);
+
+        state.Capture(ctx);
+        try
+        {
+            ctx->IASetInputLayout(null);
+            ctx->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx->VSSetShader(vs, null, 0);
+            ctx->HSSetShader(null, null, 0);
+            ctx->DSSetShader(null, null, 0);
+            ctx->GSSetShader(null, null, 0);
+            ctx->PSSetShader(ps, null, 0);
+
+            // b0 = our constants; b1, b2, ... = extra constant buffers (e.g. copies of game data).
+            var cbs = stackalloc ID3D11Buffer*[8];
+            cbs[0] = constants;
+            var cbCount = 1 + Math.Min(extraConstants.Length, 7);
+            for (var i = 1; i < cbCount; i++) cbs[i] = (ID3D11Buffer*)extraConstants[i - 1];
+            ctx->PSSetConstantBuffers(0, (uint)cbCount, cbs);
+            var samplers = stackalloc ID3D11SamplerState*[2] { pointSampler, linearSampler };
+            ctx->PSSetSamplers(0, 2, samplers);
+
+            // Output first, with no depth buffer, so any game texture is free to be read below.
+            var target0 = targetView;
+            ctx->OMSetRenderTargets(1, &target0, null);
+            ctx->OMSetBlendState(blend, null, 0xFFFFFFFF);
+            ctx->OMSetDepthStencilState(null, 0);
+            ctx->RSSetState(rasterizer);
+            var vp = new D3D11_VIEWPORT { Width = width, Height = height, MaxDepth = 1 };
+            ctx->RSSetViewports(1, &vp);
+
+            ctx->PSSetShaderResources(0, (uint)inputCount, srvs);
+            ctx->Draw(3, 0);
+
+            for (var i = 0; i < inputCount; i++) srvs[i] = null;
+            ctx->PSSetShaderResources(0, (uint)inputCount, srvs);
+        }
+        finally
+        {
+            state.Restore(ctx);
+        }
+        Error = null;
+        return true;
+    }
+
+    private bool EnsureRtv(ID3D11Texture2D* tex)
+    {
+        if (rtv != null && rtvTexture == tex) return true;
+        D3DUtil.Release(ref rtv);
+        rtvTexture = null;
+        ID3D11RenderTargetView* view;
+        var hr = device->CreateRenderTargetView((ID3D11Resource*)tex, null, &view);
+        if (hr.FAILED)
+        {
+            Error = $"could not create render target view (0x{hr.Value:X8})";
+            return false;
+        }
+        rtv = view;
+        rtvTexture = tex;
+        Plugin.Log.Debug($"{name}: new render target view");
+        return true;
+    }
+
+    public void Dispose()
+    {
+        Ready = false;
+        D3DUtil.Release(ref rtv);
+        D3DUtil.Release(ref constants);
+        D3DUtil.Release(ref blend);
+        D3DUtil.Release(ref rasterizer);
+        D3DUtil.Release(ref linearSampler);
+        D3DUtil.Release(ref pointSampler);
+        D3DUtil.Release(ref ps);
+        D3DUtil.Release(ref vs);
+        D3DUtil.Release(ref device);
+        D3DUtil.Release(ref ctx);
+    }
+}

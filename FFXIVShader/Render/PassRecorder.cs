@@ -38,6 +38,10 @@ public sealed unsafe class PassRecorder : IDisposable
     private readonly List<string> events = new();
     private readonly HashSet<nint> described = new();
     private Dictionary<nint, string> names = new();
+    private readonly Dictionary<nint, string> srvNames = new(); // shader-resource-view pointer -> texture name
+    private readonly ConstantDumper constants = new();
+    private string? previousTargetName;
+    private bool lightConstantsDumped;
     private int eventIndex;
 
     // Live counters, shown in the debug window to prove the hooks fire.
@@ -151,7 +155,16 @@ public sealed unsafe class PassRecorder : IDisposable
                 events.Clear();
                 described.Clear();
                 eventIndex = 0;
+                constants.Reset();
+                previousTargetName = null;
+                lightConstantsDumped = false;
                 names = RenderInfo.BuildNameMap();
+                srvNames.Clear();
+                foreach (var (tex, texName) in names)
+                {
+                    var srv = (nint)((Texture*)tex)->D3D11ShaderResourceView;
+                    if (srv != 0) srvNames.TryAdd(srv, texName);
+                }
                 state = State.Recording;
             }
         }
@@ -168,12 +181,68 @@ public sealed unsafe class PassRecorder : IDisposable
     private void RecordSetTarget(RenderCommandSetTarget* cmd)
     {
         var sb = new StringBuilder();
+        // Textures the PREVIOUS pass's pixel shader had bound (still bound at this switch).
+        // Slots a pass didn't touch may hold leftovers from earlier passes.
+        var reads = PreviousPassReads();
+        if (reads.Length > 0) events.Add($"        reads: {reads}");
+        DumpConstantsOfPreviousPass();
         sb.Append($"#{eventIndex++,4} SetTarget n={cmd->RenderTargetCount}");
         var n = Math.Clamp(cmd->RenderTargetCount, 0, 5);
         for (var i = 0; i < n; i++)
             sb.Append($"  rt{i}={Name(cmd->RenderTargets[i].Value)}");
         sb.Append($"  depth={Name(cmd->DepthBuffer)}");
         events.Add(sb.ToString());
+
+        var rt0 = cmd->RenderTargetCount > 0 ? (nint)cmd->RenderTargets[0].Value : 0;
+        previousTargetName = rt0 != 0 && names.TryGetValue(rt0, out var n0) ? n0 : null;
+    }
+
+    /// <summary>
+    /// Shader constants of the pass that just ended, for the passes that must know the sun:
+    /// drawing the sun shadow map (Unk120), building the sun-shadow mask (Unk48), and the first
+    /// (sun) lighting pass (LightDiffuse). See docs/findings.md.
+    /// </summary>
+    private void DumpConstantsOfPreviousPass()
+    {
+        var name = previousTargetName;
+        if (name == null) return;
+        var dev = Device.Instance();
+        if (dev == null || dev->D3D11DeviceContext == null) return;
+        var ctx = (TerraFX.Interop.DirectX.ID3D11DeviceContext*)dev->D3D11DeviceContext;
+        var label = $"after #{eventIndex - 1} ({name})";
+        switch (name)
+        {
+            case "Unk120":
+                constants.Queue(ctx, ConstantDumper.Stage.Vertex, label);
+                break;
+            case "Unk48":
+                constants.Queue(ctx, ConstantDumper.Stage.Pixel, label);
+                break;
+            case "LightDiffuse" when !lightConstantsDumped:
+                lightConstantsDumped = true;
+                constants.Queue(ctx, ConstantDumper.Stage.Pixel, label);
+                break;
+        }
+    }
+
+    private string PreviousPassReads()
+    {
+        var dev = Device.Instance();
+        if (dev == null || dev->D3D11DeviceContext == null) return "";
+        var ctx = (TerraFX.Interop.DirectX.ID3D11DeviceContext*)dev->D3D11DeviceContext;
+        const int slots = 16;
+        var srvs = stackalloc TerraFX.Interop.DirectX.ID3D11ShaderResourceView*[slots];
+        ctx->PSGetShaderResources(0, slots, srvs);
+        var sb = new StringBuilder();
+        for (var i = 0; i < slots; i++)
+        {
+            if (srvs[i] == null) continue;
+            var key = (nint)srvs[i];
+            // Unnamed views are mostly material textures (albedo maps etc.); show them short.
+            sb.Append($"t{i}={(srvNames.TryGetValue(key, out var n) ? n : "other")} ");
+            ((TerraFX.Interop.Windows.IUnknown*)srvs[i])->Release();
+        }
+        return sb.ToString().TrimEnd();
     }
 
     /// <summary>Texture name; the first time a texture appears in the capture, also its full description.</summary>
@@ -182,7 +251,11 @@ public sealed unsafe class PassRecorder : IDisposable
         if (tex == null) return "-";
         var key = (nint)tex;
         var name = names.TryGetValue(key, out var n) ? n : $"tex@{key:X}";
-        if (described.Add(key)) name += $" <{RenderInfo.Describe(tex)}>";
+        if (described.Add(key))
+        {
+            name += $" <{RenderInfo.Describe(tex)}>";
+            if (tex->D3D11ShaderResourceView != null) srvNames.TryAdd((nint)tex->D3D11ShaderResourceView, name.Split(' ')[0]);
+        }
         return name;
     }
 
@@ -196,6 +269,11 @@ public sealed unsafe class PassRecorder : IDisposable
         sb.AppendLine(RenderInfo.BuildReport());
         sb.AppendLine("=== Pass list (one frame, in execution order) ===");
         foreach (var e in events) sb.AppendLine(e);
+        sb.AppendLine();
+        sb.AppendLine("=== Shader constants (float4 rows) ===");
+        var dev = Device.Instance();
+        if (dev != null && dev->D3D11DeviceContext != null)
+            sb.AppendLine(constants.ReadAll((TerraFX.Interop.DirectX.ID3D11DeviceContext*)dev->D3D11DeviceContext));
         var text = sb.ToString();
         var count = events.Count;
 

@@ -58,6 +58,21 @@ public static unsafe class RenderInfo
         return result;
     }
 
+    /// <summary>
+    /// Offset of a RenderTargetManager texture field by its ClientStructs name, including the
+    /// private "UnkXXX" ones. -1 if ClientStructs no longer has it (renamed after a patch).
+    /// </summary>
+    public static int OffsetOf(string fieldName)
+    {
+        foreach (var slot in Slots)
+            if (slot.Name == fieldName) return slot.Offset;
+        return -1;
+    }
+
+    /// <summary>Read a RenderTargetManager texture field by offset (from <see cref="OffsetOf"/>).</summary>
+    public static Texture* TextureAt(RenderTargetManager* rtm, int offset)
+        => rtm == null || offset < 0 ? null : *(Texture**)((byte*)rtm + offset);
+
     /// <summary>Map from Texture* address to its RenderTargetManager name (built fresh; cheap).</summary>
     public static Dictionary<nint, string> BuildNameMap()
     {
@@ -169,6 +184,22 @@ public static unsafe class RenderInfo
                 var dup = seen.Add((nint)tex) ? "" : " (same texture as an earlier slot)";
                 sb.AppendLine($"  +0x{slot.Offset:X3} {slot.Name,-34} {Describe(tex)}{dup}");
             }
+        }
+
+        sb.AppendLine();
+        sb.AppendLine("=== Sun shadow camera (EnvManager.ShadowCamera) ===");
+        var env = FFXIVClientStructs.FFXIV.Client.Graphics.Environment.EnvManager.Instance();
+        if (env == null) sb.AppendLine("EnvManager not available");
+        else
+        {
+            var sc = &env->ShadowCamera;
+            sb.AppendLine($"DayTimeSeconds {env->DayTimeSeconds}  ActiveWeather {env->ActiveWeather}");
+            sb.AppendLine($"IsOrtho {sc->IsOrtho}  OrthoHeight {sc->OrthoHeight}  Near {sc->NearPlane}  Far {sc->FarPlane}  " +
+                          $"FoV {sc->FoV}  Aspect {sc->AspectRatio}  StandardZ {sc->StandardZ}  FiniteFarPlane {sc->FiniteFarPlane}");
+            sb.AppendLine($"Origin {(Vector3)sc->Origin}");
+            AppendMatrix(sb, "ViewMatrix", sc->ViewMatrix);
+            AppendMatrix(sb, "ProjectionMatrix", sc->ProjectionMatrix);
+            AppendMatrix(sb, "ProjectionMatrix2", sc->ProjectionMatrix2);
         }
 
         sb.AppendLine();

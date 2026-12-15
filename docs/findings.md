@@ -22,6 +22,53 @@ of the pass order, still to verify by looking at the texture contents.
 | #354-361 | More drawing into `ToneAdjustSource`, some with `DepthStencil` (in-world overlays?) | inferred |
 | #362 | `SwapChain.BackBuffer` bound: copy of the scene, then the **game UI** | confirmed target |
 
+## Sun direction and shadow cascades (2026-12-14)
+
+Source: two daytime captures from the same spot with the camera turned ~90°
+(`frame-20261214-233234.txt`, `frame-20261214-233248.txt`), which now include shader constants.
+
+- `EnvManager.Instance()->ShadowCamera` is an **unused placeholder** (identity view at the origin,
+  same in both captures). Don't use it.
+- `Unk48` (R8, full res) is the **screen-space sun-shadow mask**, not AO. It is built by passes
+  that read the main shadow atlas `Unk128` (2048x10240 = 5 slices of 2048), a depth copy `Unk88`
+  and `gBuffers[0]`/`[1]`/`[4]`. In these captures: #18 (setup) then **#19-23 = one pass per cascade**.
+- Pixel-shader constants of those passes:
+  - **cb1** (1024 B): camera data (view, inverse view, projection, view-projection, ...).
+  - **cb4 row 1**: **sun direction in VIEW space** (unit vector). Converted with each capture's
+    camera view matrix, both give world (0.14, 0.89, 0.43) at ET ~11:10.
+  - **cb3 rows 0-2** (per pass = per cascade): an affine **view-space → shadow (u, v, depth)** transform.
+    Rows 0 and 1 are exactly perpendicular to the sun and row 2 exactly parallel to it, in every
+    cascade of both captures. u = 0.5 along the view axis. The cascades are a near-to-far stack;
+    cascade 0 covers about the first ~12 m ahead, and each next one covers ~2-3x further.
+    cb3 rows 4-7 hold parameters (e.g. row 5 = (1/2048, 1/10240, 1/30, 1) = atlas texel size).
+  - Not yet verified: how (u, v) maps into the 5-slice atlas (likely v_atlas = (k + v) / 5) and the
+    depth-compare direction. Plan: reproduce the game's shadow mask with our own shader and compare.
+- Runtime plan (no CPU readback): at the end of each cascade pass, GPU-copy the game's cb3 and cb4
+  into our own constant buffers, then bind those in our shaders.
+
+## Correction: where tonemapping really happens (2026-12-14, second session)
+
+Measured, not inferred: a calibration (`TonemapCalibrator`) recorded 576 pixels of `Unk68` and the
+game's output in `ToneAdjustSource` from the same frame, in a night and a day scene. They are
+**identical** (within one 8-bit step, capped at 1.0), and `Unk690` is an exact copy of `Unk68`.
+So by pass #352-353 everything is already tonemapped; those passes are plain copies. The table
+below is wrong on that point.
+
+The pass captures now log which textures each pass reads, and they show the real chain
+(pass numbers from `frame-20261214-231620.txt`):
+
+| Pass | What happens |
+|---|---|
+| #248-256 | `Unk68` downsampled (960 → 480 → 240 → 64 → 16 → 4 → 1x1): **scene-brightness measurement** for auto-exposure; then a temporally adapted 1x1, then a **1024x1 RGBA16F tone-curve texture** built from it |
+| #258-273 | Bloom/glare chain (`Unk280`, `Unk298`, `unk2A0[*]`, `Unk260/268/278`), added back into `Unk68` (#273), still HDR |
+| **#274** | **The real tonemap:** reads `Unk68` (t0) + the 1024x1 curve (t1), writes `Unk258` (RGBA16F, display-encoded 0..1) |
+| #275-277 | `Unk68` ← `Unk258`, then a pass reading both (likely anti-aliasing), back to `Unk68` |
+| #278-279 | Copies into `Unk690` and `ToneAdjustSource` |
+
+How the plugin finds #274 each frame: at the next target switch, the previous target was `Unk258`
+and the pixel shader still has `Unk68` in t0 and a 1-pixel-tall texture in t1. At that moment
+`Unk68` is still HDR and `Unk258` holds the game's result. `ToneMapEffect` hooks in there.
+
 ## Milestone 1 verified in game (2026-12-14)
 
 The snow test effect (`TestEffect.cs`) ran in two locations (outdoor plaza at night, indoor

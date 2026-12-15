@@ -11,5 +11,12 @@ public class Configuration : IPluginConfiguration
     /// <summary>Open the debug window automatically when the plugin loads.</summary>
     public bool OpenDebugOnLoad { get; set; } = true;
 
+    /// <summary>Our tonemap + colour grading replaces the game's.</summary>
+    public bool ToneEnabled { get; set; } = false;
+    public ToneSettings Tone { get; set; } = ToneSettings.Presets[1].Settings.Clone();
+
+    public AoSettings Ao { get; set; } = new();
+    public VolumetricSettings Volumetric { get; set; } = new();
+
     public void Save() => Plugin.PluginInterface.SavePluginConfig(this);
 }

@@ -1,4 +1,5 @@
-﻿using Dalamud.Game.Command;
+﻿using System.IO;
+using Dalamud.Game.Command;
 using Dalamud.Interface.Windowing;
 using Dalamud.IoC;
 using Dalamud.Plugin;
@@ -22,6 +23,9 @@ public sealed class Plugin : IDalamudPlugin
     public PassRecorder Recorder { get; }
     public TextureViewer Viewer { get; }
     public TestEffect TestEffect { get; }
+    public ToneMapEffect ToneMap { get; }
+    public AoEffect Ao { get; }
+    public VolumetricEffect Volumetric { get; }
 
     private readonly WindowSystem windowSystem = new("FFXIVShader");
     private readonly DebugWindow debugWindow;
@@ -37,9 +41,24 @@ public sealed class Plugin : IDalamudPlugin
         Recorder = new PassRecorder(PluginInterface.GetPluginConfigDirectory());
         Viewer = new TextureViewer();
         TestEffect = new TestEffect();
-        unsafe { Recorder.BeforeSetTarget = cmd => TestEffect.OnSetTarget(cmd); }
+        ToneMap = new ToneMapEffect(Configuration.Tone, Path.Combine(PluginInterface.GetPluginConfigDirectory(), "captures")) { Enabled = Configuration.ToneEnabled };
+        Ao = new AoEffect(Configuration.Ao);
+        Volumetric = new VolumetricEffect(Configuration.Volumetric);
+        unsafe
+        {
+            Recorder.BeforeSetTarget = cmd =>
+            {
+                Volumetric.OnSetTarget(cmd);
+                Ao.OnSetTarget(cmd);
+                ToneMap.OnSetTarget(cmd);
+                TestEffect.OnSetTarget(cmd);
+            };
+        }
         Recorder.BeforePresent = () =>
         {
+            Volumetric.OnPresent();
+            Ao.OnPresent();
+            ToneMap.OnPresent();
             TestEffect.OnPresent();
             Viewer.Render();
         };
@@ -82,6 +101,9 @@ public sealed class Plugin : IDalamudPlugin
         Recorder.Dispose();
         Viewer.Dispose();
         TestEffect.Dispose();
+        ToneMap.Dispose();
+        Ao.Dispose();
+        Volumetric.Dispose();
     }
 
     private void OnCommand(string command, string args)
