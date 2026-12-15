@@ -123,6 +123,20 @@ public sealed class DebugWindow : Window
         ImGui.Separator();
         ImGui.Spacing();
 
+        var photo = PhotoMode.Enabled;
+        if (ImGui.Checkbox("Photo mode: maximum quality while the camera is still", ref photo))
+        {
+            PhotoMode.Enabled = photo;
+            plugin.Configuration.PhotoMode = photo;
+            plugin.Configuration.Save();
+        }
+        ImGui.SameLine();
+        ImGui.TextDisabled(!PhotoMode.Enabled ? "" : PhotoMode.Active
+            ? $"accumulating: {PhotoMode.StillFrames} frames{(PhotoMode.StillFrames >= 256 ? " (clean: take the screenshot)" : "")}"
+            : "waiting for the camera to stop");
+        ImGui.Separator();
+        DrawRtShadows();
+        ImGui.Separator();
         DrawGi();
         ImGui.Spacing();
         ImGui.Separator();
@@ -140,6 +154,26 @@ public sealed class DebugWindow : Window
         ImGui.Separator();
         ImGui.Spacing();
         DrawTone();
+    }
+
+    private void DrawRtShadows()
+    {
+        var cfg = plugin.Configuration;
+        var s = cfg.RtShadows;
+        const float w = 280;
+        ImGui.TextColored(new Vector4(1f, 0.85f, 0.5f, 1f), "Ray-traced sun shadows (DX12)");
+        ImGui.TextWrapped("Replaces the game's blurry shadow maps with traced shadows: sharp where things touch, softer " +
+                          "further from the caster, reaching to the horizon. The game's own lighting uses them.");
+        if (ImGui.Checkbox("Enable##rts", ref s.Enabled)) cfg.Save();
+        ImGui.SameLine();
+        ImGui.TextDisabled(plugin.RtShadows.Status);
+        Slider("Softness (sun size, degrees)##rts", ref s.Softness, 0.05f, 3f, w, cfg);
+        Slider("Strength (0 = game's shadows)##rts", ref s.Strength, 0f, 1f, w, cfg);
+        if (ImGui.Checkbox("Also keep the game's shadows (other players, NPCs)##rts", ref s.KeepGameShadows)) cfg.Save();
+        Slider("Shadow reach (world units)##rts", ref s.MaxDistance, 100f, 6000f, w, cfg);
+        ImGui.SetNextItemWidth(w);
+        ImGui.SliderInt("Smoothing (frames)##rts", ref s.Smoothing, 1, 32);
+        SaveWhenDone(cfg);
     }
 
     private void DrawGi()
@@ -214,6 +248,23 @@ public sealed class DebugWindow : Window
         ImGui.TextDisabled($"Local lights nearby: {plugin.Reflection.Lights.Lights.Length} (of {plugin.Reflection.Lights.SceneLightCount} in the scene)");
         Slider("Ray length##refl", ref s.MaxDistance, 20f, 1000f, w, cfg);
         DrawCharacterToggle("refl");
+        ImGui.Separator();
+        ImGui.Text("Glossy reflections (PBR)");
+        if (ImGui.Checkbox("Glossy: blurred reflections on rough surfaces##refl", ref s.Glossy)) cfg.Save();
+        ImGui.SetNextItemWidth(w);
+        if (ImGui.Combo("Roughness from gBuffers[1]##refl", ref s.RoughnessChannel, new[] { "Red", "Green", "Blue", "Alpha" }, 4)) cfg.Save();
+        if (ImGui.Checkbox("Invert roughness##refl", ref s.InvertRoughness)) cfg.Save();
+        Slider("Roughness scale##refl", ref s.RoughnessScale, 0f, 2f, w, cfg);
+        ImGui.Checkbox("Debug: show the roughness used (dark = mirror, bright = rough)##refl", ref s.DebugRoughness);
+        ImGui.Checkbox("Debug: tint detected water magenta##refl", ref s.DebugWater);
+        ImGui.Separator();
+        ImGui.Text("Water & rain");
+        Slider("Water reflections##refl", ref s.WaterStrength, 0f, 4f, w, cfg);
+        if (ImGui.Checkbox("Ground gets wet when it rains##refl", ref s.WetWhenRaining)) cfg.Save();
+        Slider("Wet ground (manual, for screenshots)##refl", ref s.ManualWetness, 0f, 1f, w, cfg);
+        Slider("Puddles##refl", ref s.PuddleAmount, 0f, 1f, w, cfg);
+        ImGui.TextDisabled($"Rain now: {plugin.Reflection.RainNow:0.00}   wetness: {plugin.Reflection.Wetness:0.00}  (needs reflections on; recapture the world to find water)");
+        ImGui.Separator();
         if (ImGui.Button("Recapture world##refl")) plugin.RayTest.Capture.Requested = true;
         ImGui.SameLine();
         ImGui.TextDisabled("(captured automatically on enable and zone change; recapture after walking far)");
@@ -534,7 +585,7 @@ public sealed class DebugWindow : Window
             rt.ShowWorldCheck = check;
             if (check) rt.Enabled = true;
         }
-        ImGui.TextDisabled("Grey = matches the game. Red = wrong distance. Yellow = missing from our copy. Blue = extra in our copy.");
+        ImGui.TextDisabled("Grey = matches the game. Red = wrong distance. Yellow = missing from our copy. Blue = extra in our copy. Cyan tint = water surface in our copy.");
         var cell = rt.TerrainAtCellCentre;
         if (ImGui.Checkbox("Terrain placement: grid-cell centre (try if the ground is red)", ref cell))
         {

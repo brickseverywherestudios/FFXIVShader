@@ -53,7 +53,7 @@ public sealed unsafe class WorldAccel : IDisposable
     private struct MaterialGpu
     {
         public uint TexOffset, Width, Height; public float AlphaThreshold;
-        public Vector3 Diffuse; public float Pad0;
+        public Vector3 Diffuse; public uint Flags; // bit 0: water surface
         public Vector3 Emissive; public float Pad1;
     }
 
@@ -111,6 +111,7 @@ public sealed unsafe class WorldAccel : IDisposable
                 Width = (uint)(t?.Width ?? 0), Height = (uint)(t?.Height ?? 0),
                 AlphaThreshold = m.AlphaThreshold,
                 Diffuse = m.DiffuseColor,
+                Flags = m.IsWater ? 1u : 0u,
                 Emissive = m.EmissiveColor,
             };
         }
@@ -143,7 +144,8 @@ public sealed unsafe class WorldAccel : IDisposable
             for (var p = 0; p < g.Parts.Count; p++)
             {
                 var part = g.Parts[p];
-                var cutout = part.Material >= 0 && world.Materials[part.Material].AlphaThreshold > 0;
+                // Cut-outs and water are non-opaque: rays test their texture / pass through water.
+                var cutout = part.Material >= 0 && (world.Materials[part.Material].AlphaThreshold > 0 || world.Materials[part.Material].IsWater);
                 var d = new D3D12_RAYTRACING_GEOMETRY_DESC
                 {
                     Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,

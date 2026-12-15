@@ -75,7 +75,7 @@ public class VolumetricSettings
     /// <summary>Brightness of the sunlit haze (god rays through gaps in the clouds).</summary>
     public float SunRays = 1.0f;
     /// <summary>How hazy the air below the clouds is (extinction per world unit near the camera; 0 = off).</summary>
-    public float RayHaze = 0.00012f;
+    public float RayHaze = 0.00007f;
     /// <summary>How quickly that haze thins with height (world units per e-fold).</summary>
     public float RayHazeHeight = 900f;
     /// <summary>Quality: samples per ray through the cloud layer (half resolution).</summary>

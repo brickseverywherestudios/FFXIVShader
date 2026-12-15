@@ -7,7 +7,7 @@ struct GeomInfo { uint IndexOffset; uint VertexOffset; int Material; uint Pad; }
 struct MaterialGpu
 {
     uint TexOffset; uint Width; uint Height; float AlphaThreshold;
-    float3 Diffuse; float Pad0;      // g_DiffuseColor tint
+    float3 Diffuse; uint Flags;      // g_DiffuseColor tint; Flags bit 0 = water surface
     float3 Emissive; float Pad1;     // g_EmissiveColor glow
 };
 
@@ -87,11 +87,16 @@ float4 SampleMaterial(int material, float2 uv)
 }
 
 // Cut-out test for a candidate hit on a non-opaque mesh (leaves, cloth edges).
+static const uint MaterialWater = 1;
+
+bool IsWaterMaterial(int material) { return material >= 0 && (Materials[material].Flags & MaterialWater) != 0; }
+
 bool PassesAlpha(TriangleRef t)
 {
     TriangleData d = FetchTriangle(t);
     if (d.Material < 0) return true;
     MaterialGpu m = Materials[d.Material];
+    if ((m.Flags & MaterialWater) != 0) return false;            // rays pass through water surfaces
     if (m.AlphaThreshold <= 0 || m.Width == 0) return true;
     return SampleMaterial(d.Material, d.Uv).a >= m.AlphaThreshold;
 }

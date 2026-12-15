@@ -251,7 +251,7 @@ float4 PSMain(VsOut i) : SV_Target
             Feedback = Math.Clamp(s.Feedback, 0, 0.95f),
             Flags = s.LightShadows ? 4u : 0,
             Frame = frame,
-            MaxHistory = Math.Clamp(s.MaxHistory, 1, 256),
+            MaxHistory = PhotoMode.History(Math.Clamp(s.MaxHistory, 1, 256), 1024),
             AoRadius = Math.Max(0.05f, s.AoRadius),
             MaxDistance = Math.Max(10, s.MaxDistance),
         };
@@ -295,7 +295,7 @@ float4 PSMain(VsOut i) : SV_Target
         for (uint it = 0; it < 4; it++)
         {
             pass[0] = it;
-            pass[1] = 1u << (int)it;           // step 1, 2, 4, 8 pixels
+            pass[1] = PhotoMode.Converging ? 0u : 1u << (int)it;   // step 1, 2, 4, 8 pixels (photo mode: no blur)
             list->SetComputeRoot32BitConstants(1, 4, pass, 0);
             list->Dispatch(groupsX, groupsY, 1);
             list->ResourceBarrier(1, &barrier);

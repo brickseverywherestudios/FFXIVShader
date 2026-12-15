@@ -5,6 +5,7 @@
 //   red    = both hit, but at different distances (misplaced / wrong model)
 //   yellow = the game shows a surface, we hit nothing (missing in our copy, e.g. characters)
 //   blue   = we hit something where the game shows sky (extra geometry in our copy)
+//   cyan tint = a water surface in our copy (water is see-through for every other ray)
 
 #define RS "RootConstants(num32BitConstants=24, b0), SRV(t0), DescriptorTable(SRV(t1), UAV(u0)), " \
            "SRV(t5), SRV(t6), SRV(t7), SRV(t8), SRV(t9), SRV(t10), SRV(t13), SRV(t14), SRV(t15)"
@@ -57,5 +58,20 @@ void main(uint2 id : SV_DispatchThreadID)
         o = float4(shade.xxx, 1);                                  // grey: match
     }
     else                       o = float4(1, 0.15, 0.1, 1);        // red: wrong distance
+
+    // Water surfaces in our copy (see-through for the trace above): cyan, brighter = nearer.
+    RayQuery<RAY_FLAG_CULL_OPAQUE> wq;
+    wq.TraceRayInline(World, RAY_FLAG_NONE, 0xFF, ray);
+    while (wq.Proceed())
+    {
+        TriangleRef cand;
+        cand.FirstGeom = wq.CandidateInstanceContributionToHitGroupIndex();
+        cand.GeomIndex = wq.CandidateGeometryIndex();
+        cand.Primitive = wq.CandidatePrimitiveIndex();
+        cand.Bary = wq.CandidateTriangleBarycentrics();
+        if (IsWaterMaterial(FetchTriangle(cand).Material)) wq.CommitNonOpaqueTriangleHit();
+    }
+    if (wq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+        o = lerp(o, float4(0, 0.9, 1, 1), 0.6 * (0.4 + 0.6 * saturate(1 - wq.CommittedRayT() / 300)));
     Output[id] = o;
 }

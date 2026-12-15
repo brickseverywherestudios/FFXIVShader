@@ -33,4 +33,24 @@ public class ReflectionSettings
     public bool LightShadows = true;
     /// <summary>Debug: ignore the game's on-screen colours and shade every reflection ourselves.</summary>
     [NonSerialized] public bool ForceTraced;
+
+    // --- Glossy (PBR) ---
+    /// <summary>Rough surfaces get blurred reflections from the game's roughness (else mirror or nothing).</summary>
+    public bool Glossy = true;
+    /// <summary>Which gBuffers[1] channel holds roughness (0 R, 1 G, 2 B, 3 A). Green looked like it in game.</summary>
+    public int RoughnessChannel = 1;
+    public bool InvertRoughness = false;
+    public float RoughnessScale = 1.0f;
+    [NonSerialized] public bool DebugRoughness;
+    [NonSerialized] public bool DebugWater;
+
+    // --- Water and rain ---
+    /// <summary>Reflections on water surfaces (lakes, rivers, sea) and puddles; 0 = off.</summary>
+    public float WaterStrength = 1.0f;
+    /// <summary>Ground gets wet when the game's weather rains (dries slowly afterwards).</summary>
+    public bool WetWhenRaining = true;
+    /// <summary>Wetness regardless of weather (0 = dry), for screenshots.</summary>
+    public float ManualWetness = 0f;
+    /// <summary>How much of the flat wet ground collects puddles (0..1).</summary>
+    public float PuddleAmount = 0.5f;
 }

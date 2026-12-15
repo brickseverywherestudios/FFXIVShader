@@ -10,93 +10,44 @@
 //  - strength follows Fresnel (faint looking straight down, strong at grazing angles).
 // Output: rgb = reflected colour, a = blend weight (composited in DX11 as scene*(1-a) + rgb*a).
 
-#define RS "CBV(b0), SRV(t0), DescriptorTable(SRV(t1, numDescriptors=4), UAV(u0), SRV(t12)), " \
-           "SRV(t5), SRV(t6), SRV(t7), SRV(t8), SRV(t9), SRV(t10), SRV(t11), UAV(u1), " \
-           "SRV(t13), SRV(t14), SRV(t15), UAV(u11)"
+#include "ReflectCommon.hlsli"
 
-#include "RtCommon.hlsli"
-
-static const uint FlagForceTraced = 1;
-static const uint FlagAutoMatch = 2;
-static const uint FlagCharacter = 8;   // the character is in the scene: detect it by ray, learn its colours
-
-cbuffer Params : register(b0)
+// ---- small procedural noise for puddles and ripples
+float Hash2(float2 p) { p = frac(p * float2(123.34, 456.21)); p += dot(p, p + 45.32); return frac(p.x * p.y); }
+float Noise2(float2 p)
 {
-    float P11; float P22; float Width; float Height;
-    float Strength; float F0; float FloorsOnly; float MaxDistance;
-    float4 InvView0; float4 InvView1; float4 InvView2; float4 InvView3;   // view -> world (row-vector)
-    float4 ViewX; float4 ViewY; float4 ViewZ;                             // world -> view: (p, 1) . ViewN
-    float SunStrength; float AmbientStrength; float SkyBrightness; uint LightCount;
-    float LocalLightStrength; float EmissiveStrength; float SeamWidth; uint Flags;
-};
+    float2 i = floor(p), f = frac(p);
+    float2 u = f * f * (3 - 2 * f);
+    return lerp(lerp(Hash2(i), Hash2(i + float2(1, 0)), u.x), lerp(Hash2(i + float2(0, 1)), Hash2(i + float2(1, 1)), u.x), u.y);
+}
+float Fbm2(float2 p) { return Noise2(p) * 0.55 + Noise2(p * 2.1 + 17.3) * 0.3 + Noise2(p * 4.3 + 41.7) * 0.15; }
 
-struct GpuLight { float3 Position; float Range; float3 Color; float FalloffPower; };
-
-Texture2D<float> GameDistance : register(t1);   // distance from the camera along each pixel's ray; sky = huge;
-                                                // negative = character pixel (not in the world copy: don't reflect)
-Texture2D<float4> Normals : register(t2);       // gBuffers[4]: world-space normal * 0.5 + 0.5
-Texture2D<float4> Scene : register(t3);         // the game's HDR scene colour (before bloom)
-Texture2D<float4> SunInfo : register(t4);       // 1x1: xyz = direction to the sun (world), w = 1 if known
-Texture2D<float4> Albedo : register(t12);       // gBuffers[2]: surface colour (sRGB-encoded)
-StructuredBuffer<GpuLight> Lights : register(t11);
-RWTexture2D<float4> Output : register(u0);
-RWByteAddressBuffer Stats : register(u1);       // [0] sum game luma, [4] sum our luma (x1024), [8] count, [12] scale (float)
-
-#include "RtShading.hlsli"
-
-float AutoScale()
+// Gently moving water: a slightly tilted normal from two scrolling noise layers (+ rain ripples).
+float3 WaterNormal(float2 xz, float rough)
 {
-    if ((Flags & FlagAutoMatch) == 0) return 1;
-    float s = asfloat(Stats.Load(12));
-    return (s > 0.01 && s < 100) ? s : 1;
+    float e = 0.05;
+    float2 a = xz * 0.35 + Time * float2(0.05, 0.03), b = xz * 0.9 - Time * float2(0.04, 0.07);
+    float h0 = Noise2(a) + Noise2(b) * 0.5;
+    float hx = Noise2(a + float2(e, 0)) + Noise2(b + float2(e * 2.6, 0)) * 0.5;
+    float hz = Noise2(a + float2(0, e)) + Noise2(b + float2(0, e * 2.6)) * 0.5;
+    float2 g = float2(hx - h0, hz - h0) / e;
+    return normalize(float3(-g.x * rough, 1, -g.y * rough));
 }
 
-[RootSignature(RS)]
-[numthreads(8, 8, 1)]
-void main(uint2 id : SV_DispatchThreadID)
+// Trace a reflection ray and colour it (the game's own colour where it rendered the spot, else ours).
+float3 ReflectedColour(uint2 id, float3 origin, float3 r)
 {
-    if (id.x >= (uint)Width || id.y >= (uint)Height) return;
-    Output[id] = 0;
-
-    float dist = GameDistance[id];
-    if (dist > SkyDistance) return;                               // sky: no reflection
-    float3 dir = ViewRayWorld((id + 0.5) / float2(Width, Height));
-
-    // Characters don't get reflections on themselves (hair, skin). Detect by the mask and, more
-    // reliably, by tracing our posed character; sample its colours while at it (every 4th pixel).
-    bool character = dist < 0;
-    dist = abs(dist);
-    uint mesh;
-    if ((Flags & FlagCharacter) != 0 && CharacterPixel(InvView3.xyz, dir, dist, mesh))
-    {
-        character = true;
-        if ((id.x % 4) == 0 && (id.y % 4) == 0) LearnCharacterColour(mesh, Albedo[id].rgb);
-    }
-    if (character) return;
-
-    float3 n = normalize(Normals[id].rgb * 2 - 1);
-    float3 pos = InvView3.xyz + dir * dist;
-
-    float mask = FloorsOnly > 0.5 ? smoothstep(0.6, 0.9, n.y) : 1;
-    float cosV = saturate(dot(-dir, n));
-    float fresnel = F0 + (1 - F0) * pow(1 - cosV, 5);
-    float weight = saturate(Strength * mask * fresnel);
-    if (weight < 0.002) return;
-
-    float3 r = reflect(dir, n);
     RayDesc ray;
-    ray.Origin = pos + n * 0.05;                                  // step off the surface
+    ray.Origin = origin;
     ray.Direction = r;
     ray.TMin = 0.02;
     ray.TMax = MaxDistance;
-
     RayQuery<RAY_FLAG_NONE> q;
     q.TraceRayInline(World, RAY_FLAG_NONE, 0xFF, ray);
     TRACE_WITH_CUTOUTS(q)
 
     float3 sky = SkyColour();
     float scale = AutoScale();
-    float3 colour;
     if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
     {
         float3 hit = ray.Origin + r * q.CommittedRayT();
@@ -109,7 +60,7 @@ void main(uint2 id : SV_DispatchThreadID)
             float edge = min(min(uv.x, 1 - uv.x), min(uv.y, 1 - uv.y));
             float w = SeamWidth > 0 ? smoothstep(0, SeamWidth, edge) : 1;
             bool sample = (Flags & FlagAutoMatch) != 0 && edge > SeamWidth && (id.x % 8) == 0 && (id.y % 8) == 0;
-            colour = game;
+            float3 colour = game;
             if (w < 1 || sample)
             {
                 float3 ours = ShadeTraced(q, hit, r, sky);
@@ -122,15 +73,144 @@ void main(uint2 id : SV_DispatchThreadID)
                     Stats.InterlockedAdd(8, 1);
                 }
             }
+            return colour;
         }
-        else colour = ShadeTraced(q, hit, r, sky) * scale;      // hidden or off-screen: ours
+        return ShadeTraced(q, hit, r, sky) * scale;              // hidden or off-screen: ours
     }
-    else
+    // Missed everything: the sky. Exact if that part of the sky is on screen.
+    float2 uv; int2 px; float camDist;
+    return (Project(InvView3.xyz + r * 5000, uv, px, camDist) && GameDistance[px] > SkyDistance)
+        ? Scene[px].rgb : sky * SkyBrightness;
+}
+
+// Nearest water surface along the camera ray in front of the game's surface (water isn't in the
+// G-buffer: the game draws it afterwards). Negative = none.
+float WaterAlong(float3 dir, float maxT)
+{
+    if (WaterStrength <= 0) return -1;
+    RayDesc ray;
+    ray.Origin = InvView3.xyz;
+    ray.Direction = dir;
+    ray.TMin = 0.05;
+    ray.TMax = maxT;
+    RayQuery<RAY_FLAG_CULL_OPAQUE> q;
+    q.TraceRayInline(World, RAY_FLAG_NONE, MaskWorld, ray);
+    while (q.Proceed())
     {
-        // Missed everything: the sky. Exact if that part of the sky is on screen.
-        float2 uv; int2 px; float camDist;
-        colour = (Project(InvView3.xyz + r * 5000, uv, px, camDist) && GameDistance[px] > SkyDistance)
-            ? Scene[px].rgb : sky * SkyBrightness;
+        TriangleRef cand;
+        cand.FirstGeom = q.CandidateInstanceContributionToHitGroupIndex();
+        cand.GeomIndex = q.CandidateGeometryIndex();
+        cand.Primitive = q.CandidatePrimitiveIndex();
+        cand.Bary = q.CandidateTriangleBarycentrics();
+        if (IsWaterMaterial(FetchTriangle(cand).Material)) q.CommitNonOpaqueTriangleHit();
     }
-    Output[id] = float4(colour, weight);
+    return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? q.CommittedRayT() : -1;
+}
+
+// GGX: sample a microfacet normal for roughness alpha (visible normals, Heitz 2018).
+float3 SampleGgx(float3 n, float3 v, float alpha, float2 u)
+{
+    float3 t1 = normalize(abs(n.y) < 0.99 ? cross(n, float3(0, 1, 0)) : cross(n, float3(1, 0, 0)));
+    float3 t2 = cross(n, t1);
+    float3 vl = float3(dot(v, t1), dot(v, t2), dot(v, n));              // view in tangent space
+    float3 vh = normalize(float3(alpha * vl.x, alpha * vl.y, vl.z));
+    float lensq = vh.x * vh.x + vh.y * vh.y;
+    float3 T1 = lensq > 0 ? float3(-vh.y, vh.x, 0) / sqrt(lensq) : float3(1, 0, 0);
+    float3 T2 = cross(vh, T1);
+    float r = sqrt(u.x), phi = 6.2831853 * u.y;
+    float p1 = r * cos(phi), p2 = r * sin(phi);
+    float s = 0.5 * (1 + vh.z);
+    p2 = (1 - s) * sqrt(1 - p1 * p1) + s * p2;
+    float3 nh = p1 * T1 + p2 * T2 + sqrt(max(0, 1 - p1 * p1 - p2 * p2)) * vh;
+    float3 hl = normalize(float3(alpha * nh.x, alpha * nh.y, max(0, nh.z)));
+    return normalize(hl.x * t1 + hl.y * t2 + hl.z * n);
+}
+
+void WriteRaw(uint2 id, float3 colour, float a, float rough)
+{
+    Raw[id] = float4(colour * a, a);          // premultiplied: blends linearly over time and space
+    RoughTex[id] = rough;
+}
+
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void main(uint2 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint)Width || id.y >= (uint)Height) return;
+    WriteRaw(id, 0, 0, 0);
+
+    float signedDist = GameDistance[id];
+    float dist = abs(signedDist);
+    bool sky = dist > SkyDistance;
+    float3 dir = ViewRayWorld((id + 0.5) / float2(Width, Height));
+
+    // Water surfaces (lakes, rivers, sea): a rippling mirror with water's Fresnel.
+    float tw = WaterAlong(dir, sky ? MaxDistance : dist + 0.3);
+    if (tw > 0)
+    {
+        float3 wp = InvView3.xyz + dir * tw;
+        float3 wn = WaterNormal(wp.xz, 0.04 + Rain * 0.12);
+        if (dot(wn, -dir) < 0.02) wn = float3(0, 1, 0);
+        float cosW = saturate(dot(-dir, wn));
+        float fw = 0.02 + 0.98 * pow(1 - cosW, 5);
+        float3 col = ReflectedColour(id, wp + float3(0, 0.05, 0), reflect(dir, wn));
+        if ((Flags & FlagDebugWater) != 0) { col = float3(1, 0, 1); fw = 0.6; }
+        WriteRaw(id, col, saturate(fw * WaterStrength), 0);
+        return;
+    }
+    if (sky) return;                                              // sky: no reflection
+
+    // Characters don't get reflections on themselves (hair, skin). Detect by the mask and, more
+    // reliably, by tracing our posed character; sample its colours while at it (every 4th pixel).
+    bool character = signedDist < 0;
+    uint mesh;
+    if ((Flags & FlagCharacter) != 0 && CharacterPixel(InvView3.xyz, dir, dist, mesh))
+    {
+        character = true;
+        if ((id.x % 4) == 0 && (id.y % 4) == 0) LearnCharacterColour(mesh, Albedo[id].rgb);
+    }
+    if (character) return;
+
+    float3 n = normalize(Normals[id].rgb * 2 - 1);
+    float3 pos = InvView3.xyz + dir * dist;
+    float rough = (Flags & FlagGlossy) != 0 ? Roughness(id) : 0;
+    if ((Flags & FlagDebugRough) != 0) { WriteRaw(id, rough.xxx * 4, 1, 0); return; }
+
+    // Rain: up-facing ground gets wet (darker, glossier) and flat spots collect puddles (mirrors).
+    float wet = Wetness * smoothstep(0.55, 0.9, n.y);
+    float puddle = 0;
+    if (wet > 0 && PuddleAmount > 0)
+    {
+        float field = Fbm2(pos.xz * 0.12);
+        puddle = smoothstep(1 - PuddleAmount * 0.55, 1 - PuddleAmount * 0.55 + 0.08, field) * saturate(wet * 1.5) * smoothstep(0.9, 0.97, n.y);
+    }
+    float darken = 1 - 0.4 * wet * (1 - puddle);                  // wet surfaces look darker
+    rough = lerp(rough, rough * 0.35, wet) * (1 - puddle);        // water film makes surfaces glossier
+
+    float mask = FloorsOnly > 0.5 ? smoothstep(0.6, 0.9, n.y) : 1;
+    float3 rn = puddle > 0.01 ? normalize(lerp(n, WaterNormal(pos.xz * 3, 0.02 + Rain * 0.1), puddle)) : n;
+
+    // Glossy: reflect about a GGX microfacet normal (random per pixel and frame; averaged over time).
+    float3 h = rn;
+    if (rough > 0.02)
+    {
+        float r1 = frac(52.9829189 * frac(dot(float2(id) + (Frame % 64) * 5.588238, float2(0.06711056, 0.00583715))));
+        float r2 = frac(r1 * 0.618034 + (Frame % 64) * 0.7548777 + Hash2(float2(id)) );
+        h = SampleGgx(rn, -dir, max(rough * rough, 0.002), float2(r1, r2));
+    }
+    float3 r = reflect(dir, h);
+    if (dot(r, rn) <= 0) r = reflect(dir, rn);                    // below the surface: fall back to the mirror
+
+    float vh = saturate(dot(-dir, h));
+    float schlick = pow(1 - vh, 5);
+    float roughFade = 1 - smoothstep(0.55, 0.9, rough);            // very rough: the game's lighting covers it
+    float weight = saturate(Strength * mask * (F0 + (1 - F0) * schlick) * roughFade);
+    float water = 0.02 + 0.98 * schlick;
+    weight = max(weight, max(wet * water * 0.45, puddle * water * WaterStrength));
+    if (weight < 0.002 && darken > 0.999) return;
+
+    float3 colour = weight >= 0.002 ? ReflectedColour(id, pos + rn * 0.05, r) : 0;
+    // The composite blends scene*(1-a) + rgb*a; fold the darkening in: scene*darken*(1-w) + colour*w.
+    float a = 1 - darken * (1 - weight);
+    WriteRaw(id, a > 1e-4 ? colour * weight / a : 0, a, rough);
 }

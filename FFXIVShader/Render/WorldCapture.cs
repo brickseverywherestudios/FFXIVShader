@@ -35,7 +35,8 @@ public sealed unsafe class WorldCapture
     public readonly record struct Part(uint IndexStart, uint IndexCount, int Material);
 
     /// <summary>What a ray hit needs of a material: diffuse texture, cut-out threshold, tint and glow.</summary>
-    public readonly record struct MaterialInfo(int Texture, float AlphaThreshold, Vector3 DiffuseColor, Vector3 EmissiveColor);
+    /// <summary>IsWater: a water surface (water/river shader): see-through for rays, a mirror for reflections.</summary>
+    public readonly record struct MaterialInfo(int Texture, float AlphaThreshold, Vector3 DiffuseColor, Vector3 EmissiveColor, bool IsWater = false);
 
     /// <summary>A diffuse texture, decoded to a small BGRA8 mip (at most 256 px).</summary>
     public sealed class TextureData
@@ -59,7 +60,7 @@ public sealed unsafe class WorldCapture
         public List<TextureData> Textures = new();
         public Dictionary<string, int> MaterialIndex = new();
         public Dictionary<string, int> TextureIndex = new();
-        public int BgObjects, TerrainPlates, FailedModels, FailedMaterials, CutoutMaterials, GlowingMaterials;
+        public int BgObjects, TerrainPlates, FailedModels, FailedMaterials, CutoutMaterials, GlowingMaterials, WaterMaterials;
         public long Triangles;
         public double Seconds;
     }
@@ -176,7 +177,7 @@ public sealed unsafe class WorldCapture
             result.Seconds = (DateTime.Now - start).TotalSeconds;
             Status = $"Captured {result.Instances.Count} instances ({bg} objects, {plates} terrain plates), " +
                      $"{result.Geometries.Count} unique models ({result.FailedModels} failed), {result.Triangles:N0} triangles, " +
-                     $"{result.Materials.Count} materials ({result.CutoutMaterials} cut-out, {result.GlowingMaterials} glowing, {result.FailedMaterials} failed), " +
+                     $"{result.Materials.Count} materials ({result.CutoutMaterials} cut-out, {result.GlowingMaterials} glowing, {result.WaterMaterials} water, {result.FailedMaterials} failed), " +
                      $"{result.Textures.Count} textures in {result.Seconds:0.0} s. Building on the GPU...";
             Completed = result;
         }
@@ -256,8 +257,11 @@ public sealed unsafe class WorldCapture
                 }
             var diffuse = material.Textures?.FirstOrDefault(t => t.TextureUsageSimple == Lumina.Models.Materials.Texture.Usage.Diffuse);
             var tex = diffuse == null ? -1 : LoadTexture(data, diffuse.TexturePath, result);
+            var shader = material.ShaderPack ?? "";
+            var isWater = shader.Contains("water", StringComparison.OrdinalIgnoreCase) || shader.Contains("river", StringComparison.OrdinalIgnoreCase);
             index = result.Materials.Count;
-            result.Materials.Add(new MaterialInfo(tex, threshold, diffuseColor, emissive));
+            result.Materials.Add(new MaterialInfo(tex, threshold, diffuseColor, emissive, isWater));
+            if (isWater) result.WaterMaterials++;
             if (threshold > 0) result.CutoutMaterials++;
             if (emissive.X + emissive.Y + emissive.Z > 0.001f) result.GlowingMaterials++;
         }

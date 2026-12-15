@@ -19,6 +19,9 @@ public class Configuration : IPluginConfiguration
     public VolumetricSettings Volumetric { get; set; } = new();
     public ReflectionSettings Reflections { get; set; } = new();
     public GiSettings Gi { get; set; } = new();
+    public RtShadowSettings RtShadows { get; set; } = new();
+    /// <summary>Accumulate for a clean, maximum-quality image while the camera is still.</summary>
+    public bool PhotoMode { get; set; } = false;
 
     /// <summary>Put your own character (posed live) into the ray-traced scene: reflections and GI.</summary>
     public bool RtCharacter { get; set; } = true;

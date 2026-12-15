@@ -46,7 +46,7 @@ public sealed unsafe class ReflectionEffect : IDisposable
     private byte* paramsMapped;
     private byte* lightsMapped;
     private ID3D12Resource* stats; // GPU-only: brightness-match sums and scale
-    private const int ParamsSlotSize = 256;
+    private const int ParamsSlotSize = 512;
     private static readonly int LightsSlotSize = LightCapture.MaxLights * sizeof(LightCapture.GpuLight);
     private ID3D12DescriptorHeap* heap;
     private Dx12Bridge.SharedTexture? distanceTex, normalsTex, sceneTex, sunTex, outputTex, albedoTex;
@@ -71,6 +71,40 @@ public sealed unsafe class ReflectionEffect : IDisposable
         public Vector4 ViewX, ViewY, ViewZ;
         public float SunStrength, AmbientStrength, SkyBrightness; public uint LightCount;
         public float LocalLightStrength, EmissiveStrength, SeamWidth; public uint Flags;
+        public float Wetness, Time, PuddleAmount, WaterStrength;
+        public float Rain; public uint Frame, RoughChannel; public float RoughScale;
+        public Vector4 PrevViewX, PrevViewY, PrevViewZ;
+        public Vector3 PrevCamPos; public uint HistoryValid; // 0 = no history, else the longest history in frames
+    }
+
+    // Glossy reflections: temporal history (re-projected by surface) and per-frame randomness.
+    private uint frame;
+    private bool historyValid;
+    private WorldAccel? historyWorld;
+    private Vector4 prevViewX, prevViewY, prevViewZ;
+    private Vector3 prevCamPos;
+    private ID3D12PipelineState* temporalPipeline, filterPipeline;
+    private readonly nint[] internalTex = new nint[6]; // raw, historyA, historyB, infoA, infoB, roughness
+    private Dx12Bridge.SharedTexture? materialTex;
+
+    // Rain wetness, eased in and out (ground soaks in ~20 s, dries in ~90 s).
+    private readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
+    private double lastTime;
+    private float wetness;
+    public float Wetness => wetness;
+    public float RainNow { get; private set; }
+
+    private float UpdateWetness()
+    {
+        var now = clock.Elapsed.TotalSeconds;
+        var dt = (float)Math.Clamp(now - lastTime, 0, 1);
+        lastTime = now;
+        var env = FFXIVClientStructs.FFXIV.Client.Graphics.Environment.EnvManager.Instance();
+        RainNow = env != null ? Math.Clamp(env->EnvState.Rain, 0, 1) : 0;
+        var target = Math.Max(Settings.WetWhenRaining && RainNow > 0.01f ? Math.Max(RainNow, 0.6f) : 0, Math.Clamp(Settings.ManualWetness, 0, 1));
+        wetness = target > wetness ? Math.Min(target, wetness + dt / 20f) : Math.Max(target, wetness - dt / 90f);
+        if (Settings.ManualWetness > 0 && target >= wetness) wetness = Math.Max(wetness, Math.Clamp(Settings.ManualWetness, 0, 1));
+        return wetness;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -187,12 +221,13 @@ float4 PSMain(VsOut i) : SV_Target { return Reflection.SampleLevel(PointSamp, i.
         var scene = RenderInfo.TextureAt(rtm, Unk68Offset);
         var normals = rtm->GBuffers[4].Value;
         var albedo = rtm->GBuffers[2].Value;
-        if (cam == null || depth == null || scene == null || normals == null || albedo == null ||
-            scene->D3D11Texture2D == null || normals->D3D11Texture2D == null || albedo->D3D11Texture2D == null)
+        var material = rtm->GBuffers[1].Value;
+        if (cam == null || depth == null || scene == null || normals == null || albedo == null || material == null ||
+            scene->D3D11Texture2D == null || normals->D3D11Texture2D == null || albedo->D3D11Texture2D == null || material->D3D11Texture2D == null)
         { Status = "Skipped: a required texture is missing."; return; }
         var w = scene->ActualWidth;
         var h = scene->ActualHeight;
-        EnsureTextures(bridge, w, h, Format(normals), Format(scene), Format(albedo));
+        EnsureTextures(bridge, w, h, Format(normals), Format(scene), Format(albedo), Format(material));
 
         // Camera matrices: view (world -> view) and its inverse, row-vector convention.
         var v = (Matrix4x4)cam->ViewMatrix;
@@ -206,6 +241,7 @@ float4 PSMain(VsOut i) : SV_Target { return Reflection.SampleLevel(PointSamp, i.
         CopyInto(normalsTex!, normals);
         CopyInto(sceneTex!, scene);
         CopyInto(albedoTex!, albedo);
+        CopyInto(materialTex!, material);
         Span<nint> sunCbs = stackalloc nint[6];
         var sp = new SunParams
         {
@@ -238,8 +274,22 @@ float4 PSMain(VsOut i) : SV_Target { return Reflection.SampleLevel(PointSamp, i.
             LocalLightStrength = Math.Max(0, s.LocalLightStrength),
             EmissiveStrength = Math.Max(0, s.EmissiveStrength),
             SeamWidth = Math.Clamp(s.SeamWidth, 0, 0.5f),
-            Flags = (s.ForceTraced ? 1u : 0) | (s.AutoMatch ? 2u : 0) | (s.LightShadows ? 4u : 0),
+            Flags = (s.ForceTraced ? 1u : 0) | (s.AutoMatch ? 2u : 0) | (s.LightShadows ? 4u : 0) |
+                    (s.Glossy ? 16u : 0) | (s.DebugWater ? 32u : 0) | (s.DebugRoughness ? 64u : 0) | (s.InvertRoughness ? 128u : 0),
+            Wetness = UpdateWetness(),
+            Time = (float)clock.Elapsed.TotalSeconds,
+            PuddleAmount = Math.Clamp(s.PuddleAmount, 0, 1),
+            WaterStrength = Math.Max(0, s.WaterStrength),
         };
+        p.Rain = RainNow;
+        var camPos = new Vector3(inv.M41, inv.M42, inv.M43);
+        var valid = historyValid && historyWorld == rt.World && Vector3.Distance(camPos, prevCamPos) < 10f;
+        p.Frame = frame;
+        p.RoughChannel = (uint)Math.Clamp(s.RoughnessChannel, 0, 3);
+        p.RoughScale = Math.Max(0, s.RoughnessScale);
+        p.PrevViewX = prevViewX; p.PrevViewY = prevViewY; p.PrevViewZ = prevViewZ;
+        p.PrevCamPos = prevCamPos;
+        p.HistoryValid = valid ? (uint)PhotoMode.History(24, 512) : 0;
         var list = bridge.Begin();
         var slot = bridge.CurrentSlot; // its previous GPU work is finished: safe to overwrite this slot
         var tlasAddress = rt.PrepareFrame(list); // world + posed character (once per frame)
@@ -271,9 +321,21 @@ float4 PSMain(VsOut i) : SV_Target { return Reflection.SampleLevel(PointSamp, i.
         var statsBarrier = new D3D12_RESOURCE_BARRIER { Type = D3D12_RESOURCE_BARRIER_TYPE.D3D12_RESOURCE_BARRIER_TYPE_UAV };
         statsBarrier.UAV.pResource = stats;
         list->ResourceBarrier(1, &statsBarrier);
+        var all = new D3D12_RESOURCE_BARRIER { Type = D3D12_RESOURCE_BARRIER_TYPE.D3D12_RESOURCE_BARRIER_TYPE_UAV };
         list->SetPipelineState(pipeline);
         list->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
+        list->ResourceBarrier(1, &all);
+        list->SetPipelineState(temporalPipeline);
+        list->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
+        list->ResourceBarrier(1, &all);
+        list->SetPipelineState(filterPipeline);
+        list->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
         var finished = bridge.Submit(ready);
+        prevViewX = p.ViewX; prevViewY = p.ViewY; prevViewZ = p.ViewZ;
+        prevCamPos = camPos;
+        historyValid = true;
+        historyWorld = rt.World;
+        frame++;
 
         // 3. DX11: wait for the trace, blend into the HDR scene.
         bridge.WaitInDx11(finished);
@@ -324,6 +386,8 @@ float4 PSMain(VsOut i) : SV_Target { return Reflection.SampleLevel(PointSamp, i.
             Check(device->CreateComputePipelineState(&desc, __uuidof<ID3D12PipelineState>(), (void**)&pso), "CreateComputePipelineState(reflect)");
             pipeline = pso;
         }
+        temporalPipeline = CreateExtraPipeline(device, LoadShader("ReflectTemporal.cso"), "reflect temporal");
+        filterPipeline = CreateExtraPipeline(device, LoadShader("ReflectFilter.cso"), "reflect filter");
         var resolveBytes = LoadShader("ReflectResolve.cso"); // same root signature
         fixed (byte* b = resolveBytes)
         {
@@ -351,20 +415,47 @@ float4 PSMain(VsOut i) : SV_Target { return Reflection.SampleLevel(PointSamp, i.
             D3D12_RESOURCE_FLAGS.D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATES.D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         var heapDesc = new D3D12_DESCRIPTOR_HEAP_DESC
         {
-            Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors = 6, Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors = 13, Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
         };
         ID3D12DescriptorHeap* hp;
         Check(device->CreateDescriptorHeap(&heapDesc, __uuidof<ID3D12DescriptorHeap>(), (void**)&hp), "CreateDescriptorHeap(reflect)");
         heap = hp;
     }
 
-    private void EnsureTextures(Dx12Bridge bridge, uint w, uint h, DXGI_FORMAT normalsFormat, DXGI_FORMAT sceneFormat, DXGI_FORMAT albedoFormat)
+    private ID3D12PipelineState* CreateExtraPipeline(ID3D12Device5* device, byte[] bytes, string what)
     {
-        if (outputTex != null && outputTex.Width == w && outputTex.Height == h &&
-            normalsTex!.Format == normalsFormat && sceneTex!.Format == sceneFormat && albedoTex!.Format == albedoFormat) return;
+        fixed (byte* b = bytes)
+        {
+            var desc = new D3D12_COMPUTE_PIPELINE_STATE_DESC
+            {
+                pRootSignature = rootSignature,
+                CS = new D3D12_SHADER_BYTECODE { pShaderBytecode = b, BytecodeLength = (nuint)bytes.Length },
+            };
+            ID3D12PipelineState* pso;
+            Check(device->CreateComputePipelineState(&desc, __uuidof<ID3D12PipelineState>(), (void**)&pso), $"CreateComputePipelineState({what})");
+            return pso;
+        }
+    }
+
+    private void ReleaseInternal()
+    {
+        for (var i = 0; i < internalTex.Length; i++)
+        {
+            if (internalTex[i] != 0) ((ID3D12Resource*)internalTex[i])->Release();
+            internalTex[i] = 0;
+        }
+    }
+
+    private void EnsureTextures(Dx12Bridge bridge, uint w, uint h, DXGI_FORMAT normalsFormat, DXGI_FORMAT sceneFormat, DXGI_FORMAT albedoFormat, DXGI_FORMAT materialFormat)
+    {
+        if (outputTex != null && outputTex.Width == w && outputTex.Height == h && normalsTex!.Format == normalsFormat &&
+            sceneTex!.Format == sceneFormat && albedoTex!.Format == albedoFormat && materialTex!.Format == materialFormat) return;
         bridge.WaitIdle();
-        foreach (var t in new[] { distanceTex, normalsTex, sceneTex, sunTex, outputTex, albedoTex }) t?.Dispose();
+        foreach (var t in new[] { distanceTex, normalsTex, sceneTex, sunTex, outputTex, albedoTex, materialTex }) t?.Dispose();
+        ReleaseInternal();
+        historyValid = false;
         albedoTex = bridge.CreateSharedTexture(w, h, albedoFormat, dx12Writes: false);
+        materialTex = bridge.CreateSharedTexture(w, h, materialFormat, dx12Writes: false);
         distanceTex = bridge.CreateSharedTexture(w, h, DXGI_FORMAT_R32_FLOAT, dx12Writes: false);
         sunTex = bridge.CreateSharedTexture(1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, dx12Writes: false); // DX12-created RGBA32F fails to open in DX11 (0x80070057), tested
         normalsTex = bridge.CreateSharedTexture(w, h, normalsFormat, dx12Writes: false);
@@ -395,6 +486,27 @@ float4 PSMain(VsOut i) : SV_Target { return Reflection.SampleLevel(PointSamp, i.
         };
         albedoSrv.Texture2D.MipLevels = 1;
         device->CreateShaderResourceView(albedoTex.Resource12, &albedoSrv, cpu); // t12, after the UAV in the table
+        cpu.ptr += step;
+        var materialSrv = new D3D12_SHADER_RESOURCE_VIEW_DESC
+        {
+            Format = materialTex.Format, ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D, Shader4ComponentMapping = 0x1688,
+        };
+        materialSrv.Texture2D.MipLevels = 1;
+        device->CreateShaderResourceView(materialTex.Resource12, &materialSrv, cpu);           // t16
+        cpu.ptr += step;
+        // u2..u7: raw, history A/B, info A/B, roughness.
+        var formats = new[]
+        {
+            DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT,
+            DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32_FLOAT,
+        };
+        for (var i = 0; i < internalTex.Length; i++)
+        {
+            internalTex[i] = (nint)bridge.CreateTexture(w, h, formats[i]);
+            var u = new D3D12_UNORDERED_ACCESS_VIEW_DESC { Format = formats[i], ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D };
+            device->CreateUnorderedAccessView((ID3D12Resource*)internalTex[i], null, &u, cpu);
+            cpu.ptr += step;
+        }
     }
 
     private static void Check(TerraFX.Interop.Windows.HRESULT hr, string what)
@@ -405,7 +517,10 @@ float4 PSMain(VsOut i) : SV_Target { return Reflection.SampleLevel(PointSamp, i.
     public void Dispose()
     {
         rt.Bridge?.WaitIdle();
-        foreach (var t in new[] { distanceTex, normalsTex, sceneTex, sunTex, outputTex, albedoTex }) t?.Dispose();
+        foreach (var t in new[] { distanceTex, normalsTex, sceneTex, sunTex, outputTex, albedoTex, materialTex }) t?.Dispose();
+        ReleaseInternal();
+        D3DUtil.Release(ref temporalPipeline);
+        D3DUtil.Release(ref filterPipeline);
         sunPass.Dispose();
         D3DUtil.Release(ref heap);
         D3DUtil.Release(ref pipeline);

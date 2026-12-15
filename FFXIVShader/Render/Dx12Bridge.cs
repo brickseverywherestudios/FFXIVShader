@@ -57,6 +57,7 @@ public sealed unsafe class Dx12Bridge : IDisposable
 
     public Dx12Bridge()
     {
+        current = this;
         try
         {
             Init();
@@ -154,9 +155,19 @@ public sealed unsafe class Dx12Bridge : IDisposable
         Plugin.Log.Information($"DX12 bridge ready on {AdapterName}, ray tracing tier {RaytracingTier}");
     }
 
+    private static Dx12Bridge? current;
+
     private static void Check(HRESULT hr, string what)
     {
-        if (hr.FAILED) throw new InvalidOperationException($"{what} failed: 0x{hr.Value:X8}");
+        if (!hr.FAILED) return;
+        // 0x887A0005 = the GPU dropped the device (a GPU-side fault or hang): say why, and how to recover.
+        if ((uint)hr.Value == 0x887A0005 && current?.Device != null)
+        {
+            var reason = current.Device->GetDeviceRemovedReason();
+            throw new InvalidOperationException($"{what} failed: the GPU removed the DX12 device (reason 0x{(uint)reason.Value:X8}). " +
+                                                "Reload the plugin to recover.");
+        }
+        throw new InvalidOperationException($"{what} failed: 0x{hr.Value:X8}");
     }
 
     // ---------------------------------------------------------------- resources

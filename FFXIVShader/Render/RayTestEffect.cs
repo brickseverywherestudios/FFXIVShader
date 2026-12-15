@@ -360,6 +360,11 @@ float4 PSMain(VsOut i) : SV_Target { return Traced.SampleLevel(PointSamp, i.uv, 
     {
         var start = DateTime.Now;
         bridge!.WaitIdle();
+        // The old world's acceleration structures are about to be freed: anything prepared this frame
+        // (the per-frame TLAS, the static TLAS address) refers to them. Prepare again for the new world
+        // (tracing a freed TLAS crashes the GPU: "device removed").
+        preparedThisFrame = false;
+        frameWorld = null;
         world?.Dispose();
         world = new WorldAccel(bridge);
         var list = bridge.Begin();

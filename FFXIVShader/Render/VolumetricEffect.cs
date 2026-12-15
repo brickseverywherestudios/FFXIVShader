@@ -94,7 +94,7 @@ public sealed unsafe class VolumetricEffect : IDisposable
         public Vector4 VisibleSun; // xyz = direction to the visible sun/moon (world), w = 1 if known
         public float Daylight;     // 1 = day (the sun is the visible body), 0 = night (the moon)
         public Vector3 PrevCamPos; // last frame's camera position (re-projecting the rays on terrain)
-        public float RayHaze, RayHazeHeight, Pad3, Pad4;
+        public float RayHaze, RayHazeHeight, CloudBlend, CloudNoClamp;
     }
 
     private const int FlagClouds = 1, FlagSky = 2, FlagMask = 4, FlagSunFix = 8;
@@ -126,7 +126,7 @@ cbuffer Params : register(b0)
     float4 VisibleSun;   // direction to the visible sun/moon (world), w = 1 if known (EnvManager + 0x690)
     float Daylight;      // 1 = day (sun), 0 = night (moon): our sky and sun disk only by day
     float3 PrevCamPos;
-    float RayHaze; float RayHazeHeight; float Pad3; float Pad4;
+    float RayHaze; float RayHazeHeight; float CloudBlend; float CloudNoClamp;   // temporal blend; photo mode
 };
 static const int FlagClouds = 1, FlagSky = 2, FlagMask = 4, FlagSunFix = 8;
 static const float SunBlock = 24;
@@ -434,13 +434,14 @@ float3 SunBeams(float3 dirW, float3 sunW, float sceneDist, float jitter, out flo
 {
     airT = 1;
     if (RayHaze <= 0) return 0;
-    float len = min(sceneDist, 16000);
+    // Over the sky only a few km: the game's sky already contains its own distant atmosphere.
+    float len = min(sceneDist, sceneDist > 1e5 ? 4000 : 16000);
     float c0, c1;
     if (CloudBottom > 0 && dirW.y > 0 && CloudSpan(dirW, c0, c1)) len = min(len, c0);
     float3 sunLight = CloudSunColour(sunW) * BeamStrength * lerp(0.3, 1, Daylight);
-    float3 ambient = GameSkyColour() * 0.6;
+    float3 ambient = GameSkyColour() * 0.35;
     float mu = dot(dirW, sunW);
-    float phase = lerp(HG(mu, 0.65), 1, 0.25);                    // bright towards the sun, visible from the side
+    float phase = lerp(HG(mu, 0.5), 1, 0.3);                      // a soft glow towards the sun, visible from the side
     bool sunUpHere = sunW.y > 0.02;
     float dt = len / 40;
     float3 L = 0;
@@ -568,8 +569,9 @@ float4 PSMain(VsOut i) : SV_Target
         lo = min(lo, n); hi = max(hi, n);
     }
     float4 pad = (hi - lo) * 0.25;
-    float4 hist = clamp(History.SampleLevel(LinearSamp, puv, 0), lo - pad, hi + pad);
-    return lerp(hist, cur, 0.12);
+    float4 hist = History.SampleLevel(LinearSamp, puv, 0);
+    if (CloudNoClamp < 0.5) hist = clamp(hist, lo - pad, hi + pad);
+    return lerp(hist, cur, CloudBlend);
 }";
 
     // Sky calibration (2x1 target, blended over time): the game's average sky colour, and the colour
@@ -837,8 +839,10 @@ float4 PSMain(VsOut i) : SV_Target
     float T = exp(-OpticalDepth(dist, dirW.y));
     float TNear = exp(-OpticalDepth(nearLen, dirW.y));
     float phase = Phase(dot(dirW, visW), Anisotropy);
-    float3 sunNear = Shafts(i.uv, sky ? 1e6 : dist);                             // shadowed
-    float3 sunFar = (TNear - T) * phase * Color * Intensity;                     // beyond shaft range
+    // Sunlight in the haze dims and reddens as the sun gets low (more air to cross), relative to noon.
+    float3 sunDim = SunTransmittance(visW, 0.3) / max(SunTransmittance(float3(0, 1, 0), 0.3), 1e-3);
+    float3 sunNear = Shafts(i.uv, sky ? 1e6 : dist) * sunDim;                    // shadowed
+    float3 sunFar = (TNear - T) * phase * Color * Intensity * sunDim;            // beyond shaft range
     float3 skyLight = (1 - T) * AmbientColor * AmbientIntensity;
     float3 haze = ((sunNear + sunFar) * sunUp + skyLight) * brightness * 2;
 
@@ -968,7 +972,9 @@ float4 PSMain(VsOut i) : SV_Target
             CloudFade = Math.Max(100f, s.CloudFade),
             SunDisk = Math.Max(0f, s.SunDisk),
             Frame = cloudFrame % 1024,
-            CloudSteps = Math.Clamp(s.CloudSteps, 8, 256),
+            CloudSteps = Math.Clamp(PhotoMode.Active ? s.CloudSteps * 2 : s.CloudSteps, 8, 256),
+            CloudBlend = PhotoMode.Active ? 1f / Math.Clamp(PhotoMode.StillFrames, 8, 256) : 0.12f,
+            CloudNoClamp = PhotoMode.Converging ? 1 : 0,
             BeamStrength = Math.Max(0f, s.SunRays),
             PrevView0 = prevView0, PrevView1 = prevView1, PrevView2 = prevView2,
             VisibleSun = ReadVisibleSun(),
