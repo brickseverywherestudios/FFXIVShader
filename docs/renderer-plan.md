@@ -169,9 +169,9 @@ from placed key and rim lights, which no amount of natural light reproduces.
   into). Small textures (128 px), no strands.
 - **Scenery surfaces: done.** Both layers, real tint, roughness and bumps for what rays meet; bumps and highlights only on
   what a reflection shows (bounced light doesn't need them). Not yet seen: people and bumps in a real mirror-like surface.
-- **Grass: built (`GrassCapture`), not yet seen in a field.** At most 700,000 cards per zone, thinned evenly; stands still.
-  Load test with a whole field: no crash, 0.7 s to build, light 6.3 -> 9.2 ms in that view. To check in a field: size,
-  direction and colour (views 8 and 9), shadows on the swaying grass the game draws, frame rate. Switch in the debug window.
+- **Grass: done, seen in Middle La Noscea** (`GrassCapture`). At most 700,000 cards per zone, thinned evenly; stands still until
+  the wind. Costs about 2 ms of light there (67 -> 58 FPS). Not compared blade by blade with the drawn grass. Switch in the
+  debug window.
 - Scenery that moves (banners, doors, ships, leaves in the wind) still stands still in the copy.
 
 **6. Our own water, lit fog, rain.** Replace the game's water completely (owner's wish, 2026-12-15): moving waves,

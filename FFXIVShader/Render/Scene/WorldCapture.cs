@@ -66,7 +66,11 @@ public sealed unsafe class WorldCapture
     private const uint ColourScaleId = 0xA5D02C52, NormalScaleUvId = 0xBB99CF76, MultiDiffuseId = 0x3F8AC211, NormalStrengthId = 0xB5545FBB, MultiNormalStrengthId = 0x793AC5A3;
     private const uint ColourMap1 = 0x6968DF0A, NormalMap0 = 0xAAB4D9E9, NormalMap1 = 0xDDB3E97F, SpecularMap0 = 0x1BBC2F12, SpecularMap1 = 0x6CBB1F84;
 
-    public readonly record struct Instance(string Path, Matrix4x4 World, bool IsTerrain, Vector3 TerrainCentre);
+    public readonly record struct Instance(string Path, Matrix4x4 World, bool IsTerrain, Vector3 TerrainCentre)
+    {
+        /// <summary>World is exact; TerrainCentre is only for ground that terrain.tera does not list.</summary>
+        public bool TerrainPlaced { get; init; }
+    }
 
     public sealed class Result
     {
@@ -190,6 +194,7 @@ public sealed unsafe class WorldCapture
                 result.Triangles += g.Indices.Length / 3;
                 if (++done % 100 == 0) Status = $"Loading models: {done} unique so far...";
             }
+            PlaceTerrain(data, result);
             if (Grass)
             {
                 try { Plugin.Log.Information("Grass: " + GrassCapture.Add(data, result, p => LoadGeometry(data, p, result), p => LoadTexture(data, p, result, 1024))); }
@@ -210,6 +215,33 @@ public sealed unsafe class WorldCapture
             Plugin.Log.Error(e, "World model loading");
         }
         finally { busy = false; }
+    }
+
+    /// <summary>Puts every piece of ground where the zone's terrain.tera says. The game's own box around a piece is not good enough:
+    /// its middle can differ from the middle of the ground (docs/findings.md).</summary>
+    private static void PlaceTerrain(Lumina.GameData data, Result result)
+    {
+        var files = new Dictionary<string, byte[]?>();
+        int placed = 0, kept = 0;
+        Vector3 worst = default;
+        for (var i = 0; i < result.Instances.Count; i++)
+        {
+            var inst = result.Instances[i];
+            if (!inst.IsTerrain) continue;
+            var slash = inst.Path.LastIndexOf('/');
+            var folder = inst.Path[..(slash + 1)];
+            if (!files.TryGetValue(folder, out var tera))
+                files[folder] = tera = data.FileExists(folder + "terrain.tera") ? data.GetFile(folder + "terrain.tera")?.Data : null;
+            if (tera == null || tera.Length < 52 || !int.TryParse(inst.Path.AsSpan(slash + 1, inst.Path.Length - slash - 5), out var n) ||
+                n < 0 || n >= BitConverter.ToInt32(tera, 4) || 56 + n * 4 > tera.Length) { kept++; continue; }
+            var size = BitConverter.ToInt32(tera, 8);
+            var at = new Vector3(size * (BitConverter.ToInt16(tera, 52 + n * 4) + 0.5f), 0, size * (BitConverter.ToInt16(tera, 54 + n * 4) + 0.5f));
+            var g = result.Geometries[inst.Path];
+            if (g.Indices.Length > 0) worst = Vector3.Max(worst, Vector3.Abs(inst.TerrainCentre - (g.Min + g.Max) * 0.5f - at));
+            result.Instances[i] = inst with { World = Matrix4x4.CreateTranslation(at), TerrainPlaced = true };
+            placed++;
+        }
+        Plugin.Log.Information($"Ground: {placed} pieces placed by terrain.tera, {kept} by their box. The box way would be off by up to {worst.X:F2}, {worst.Y:F2}, {worst.Z:F2} m.");
     }
 
     private static Geometry? LoadGeometry(Lumina.GameData data, string path, Result result)

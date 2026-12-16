@@ -189,7 +189,7 @@ public sealed unsafe class WorldAccel : IDisposable
         {
             if (!modelIndex.TryGetValue(inst.Path, out var mi)) continue;
             var g = models[mi];
-            var m = !inst.IsTerrain ? inst.World
+            var m = !inst.IsTerrain || inst.TerrainPlaced ? inst.World
                 : terrainAtCellCentre ? Matrix4x4.CreateTranslation(inst.TerrainCentre)
                 : Matrix4x4.CreateTranslation(inst.TerrainCentre - (g.Min + g.Max) * 0.5f);
             var desc = new D3D12_RAYTRACING_INSTANCE_DESC();

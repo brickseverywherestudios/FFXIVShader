@@ -109,7 +109,10 @@ off-screen objects (a glowing flower hedge) correctly reflected, 183 FPS on an R
 sibling list): `BgObject` = model (`ModelResourceHandle->ResourceHandle.FileName`) + Position /
 Rotation (quaternion) / Scale; `Terrain` = `TerrainPlates[*]` with `ModelResourceHandle` and a
 world-space `BoundsCenter`. Terrain plate vertices are local to a 64x64 grid cell; placing each plate
-by moving its geometry's bounding-box centre onto `BoundsCenter` is correct (verified). Models are
+by moving its geometry's bounding-box centre onto `BoundsCenter` is right in towns only: in Middle La Noscea the game's box
+middle is up to 2.4 m higher than the ground's (probably the grass on it), which buried the drawn ground (pitch black).
+Exact: `bgplate/terrain.tera`: plate count (int at 4), size (int at 8), from 52 two shorts per plate; origin = size x (short + 0.5),
+height 0. Plate number = the model's file name. Models are
 parsed with Lumina (`new Model(gameData, path, ModelLod.High)`); `WorldAccel` builds one BLAS per
 unique model and a TLAS of instances (DXR wants the transposed 3x4 of a System.Numerics matrix).
 
@@ -402,7 +405,7 @@ Files per zone, in `<zone>/grass/` next to `bgplate`. Read offline; feet are wit
   From 0x60 patches: "dgs", box (6 floats, from +4), 36 counts (u16, from +28), then at +100 the plants, 26 bytes each, sorted by slot.
 - Plant: position (3 halves, from the origin, the foot), quaternion (4 halves), two sizes (halves), ..., byte 22 = kind.
 - Slots 0-2 = cards: slot = picture, kind = column of 8. First size = height, second = width (inferred from the pictures'
-  proportions, not checked in game). Slots 3 and up = bushes: kind = model, first size = scale.
+  proportions; looks right in Middle La Noscea). Slots 3 and up = bushes: kind = model, first size = scale.
 - Bytes 23-25 look like the place in `-grass_color.tex` for a tint; not understood, not used.
 - Up to 3 million cards per zone. The Dawntrail zones tried had none of these files.
 
