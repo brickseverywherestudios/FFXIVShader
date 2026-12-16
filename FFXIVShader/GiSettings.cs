@@ -23,6 +23,8 @@ public class GiSettings
     public float Feedback = 0.4f;
     /// <summary>Frames blended together (more = smoother but slower to react to changes).</summary>
     public int MaxHistory = 32;
+    /// <summary>Bounce rays per pixel per frame: more = less noise/flicker when moving, slower.</summary>
+    public int RaysPerPixel = 2;
     /// <summary>How far GI rays travel, in world units.</summary>
     public float MaxDistance = 200f;
     public float SkyBrightness = 1.0f;
@@ -31,4 +33,31 @@ public class GiSettings
     public float LocalLightStrength = 1.0f;
     public float EmissiveStrength = 1.0f;
     public bool LightShadows = true;
+
+    // ---- Full relight: our lighting replaces the game's (see GiEffect.Relight) ----
+    /// <summary>
+    /// Light every surface with our sun, ray-traced sky + bounce light and the game's lamps, inside the game's
+    /// own lighting buffer (before fog, transparency, bloom). Replaces the "Bounced light" composite.
+    /// </summary>
+    public bool Relight = true;
+    /// <summary>0 = the game's lighting, 1 = fully ours.</summary>
+    public float RelightStrength = 1.0f;
+    /// <summary>How many times brighter direct sun is than the open sky's light (real clear day: about 5-8).</summary>
+    public float SunToSky = 6.0f;
+    /// <summary>Multiplier on our sun.</summary>
+    public float RelightSun = 1.0f;
+    /// <summary>How much of the game's sun colour to use: 0 = white sunlight, 1 = the game's (warm) colour.</summary>
+    public float SunTint = 0.5f;
+    /// <summary>Our sun's shine on surfaces (specular highlights and bright rims at grazing angles). 0 = none.</summary>
+    public float Shine = 1.0f;
+    /// <summary>Multiplier on our sky + bounce light (lower = deeper shade).</summary>
+    public float RelightAmbient = 1.0f;
+    /// <summary>Saturation of the sky + bounce light (blue sky in shade, warm bounce). 1 = as traced.</summary>
+    public float RelightAmbientColour = 1.0f;
+    /// <summary>Multiplier on the game's lamps, torches and crystals.</summary>
+    public float RelightLamps = 1.0f;
+    /// <summary>The game's lighting buffer already contains the surface colour (diffuse light x albedo).</summary>
+    public bool LightingHasAlbedo = true;
+    /// <summary>Debug view: 0 off, 1 sky + bounce only, 2 sun only, 3 lamps only, 4 reprojection check.</summary>
+    [NonSerialized] public int RelightDebug = 0;
 }

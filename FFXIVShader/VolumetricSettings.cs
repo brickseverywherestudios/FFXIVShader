@@ -14,6 +14,13 @@ public class VolumetricSettings
     public bool Enabled = false;
 
     // --- Haze (shared density model: thick near the reference height, thinning with altitude) ---
+    /// <summary>
+    /// Real air: haze takes the sky's colour at the horizon (blue, warm towards the sun, orange at sunset)
+    /// and uses AirDensity, about 10x thinner than the old stylised haze, so distance stays crisp but deep.
+    /// </summary>
+    public bool RealAir = true;
+    /// <summary>Air thickness per world unit when RealAir is on (0.0003 crystal clear .. 0.003 hazy).</summary>
+    public float AirDensity = 0.0003f;
     /// <summary>Haze thickness per world unit at the reference height.</summary>
     public float Density = 0.006f;
     /// <summary>How fast haze thins with height (per world unit). 0 = same everywhere.</summary>

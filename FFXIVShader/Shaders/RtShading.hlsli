@@ -74,6 +74,9 @@ bool Project(float3 p, out float2 uv, out int2 pixel, out float dist)
 // Average colour of the visible sky (16 probes across the upper screen); scene average if no sky is visible.
 float3 SkyColour()
 {
+    // GI passes a remembered sky colour next to the sun direction (2x1); elsewhere this reads 0 (1x1 texture).
+    float4 remembered = SunInfo[int2(1, 0)];
+    if (remembered.w > 0.5) return remembered.rgb;
     float3 sky = 0, total = 0; float n = 0;
     [unroll] for (int i = 0; i < 16; i++)
     {

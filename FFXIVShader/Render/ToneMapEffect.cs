@@ -43,6 +43,7 @@ public sealed unsafe class ToneMapEffect : IDisposable
     private nint previousTarget;
     private uint frame;
     private readonly FullscreenPass pass;
+    private readonly CinematicPost cinematic = new();
 
     private ID3D11DeviceContext* ctx;
     private ID3D11Device* device;
@@ -62,19 +63,24 @@ public sealed unsafe class ToneMapEffect : IDisposable
         public Vector3 WhiteBalance; public int Tonemapper;
         public Vector3 Lift; public float Vignette;
         public Vector3 Gain; public float Midtones;
-        public float Split; public uint Frame; public int ReplaceCurve; public float Pad;
+        public float Split; public uint Frame; public int ReplaceCurve; public float AutoExposure;
+        public float Bloom, Grain, Aberration, Pad;
     }
 
     private const string Hlsl = @"
 Texture2D<float4> Src : register(t0);
+Texture2D<float4> ExposureTex : register(t1);   // cinematic: 1x1 adapted log2 brightness
+Texture2D<float4> BloomTex : register(t2);      // cinematic: half-res bloom (sum of 6 levels)
 SamplerState PointSamp : register(s0);
+SamplerState LinearSamp : register(s1);
 cbuffer Params : register(b0)
 {
     float ExposureScale; float Contrast; float Saturation; float Vibrance;
     float3 WhiteBalance; int Tonemapper;
     float3 Lift; float Vignette;
     float3 Gain; float Midtones;
-    float Split; uint Frame; int ReplaceCurve; float Pad;
+    float Split; uint Frame; int ReplaceCurve; float AutoExposure;
+    float Bloom; float Grain; float Aberration; float Pad;
 };
 
 static const float3 LumaW = float3(0.2126, 0.7152, 0.0722);
@@ -85,7 +91,7 @@ float3 AgxContrast(float3 x)
     float3 x2 = x * x; float3 x4 = x2 * x2;
     return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
 }
-float3 AgX(float3 c)
+float3 AgX(float3 c, bool punchy)
 {
     const float3x3 inMat = float3x3(0.842479062253094, 0.0423282422610123, 0.0423756549057051,
                                     0.0784335999999992, 0.878468636469772, 0.0784336,
@@ -98,6 +104,13 @@ float3 AgX(float3 c)
     c = clamp(log2(max(c, 1e-10)), minEv, maxEv);
     c = (c - minEv) / (maxEv - minEv);
     c = AgxContrast(c);
+    if (punchy)
+    {
+        // Blender's AgX ""Punchy"" look: more contrast and saturation, in AgX's own (log) space.
+        c = pow(max(c, 0), 1.35);
+        float l = dot(c, float3(0.2126, 0.7152, 0.0722));
+        c = l + 1.4 * (c - l);
+    }
     c = mul(c, outMat);
     return pow(saturate(c), 2.2);
 }
@@ -138,15 +151,45 @@ float4 PSMain(VsOut i) : SV_Target
 
     float3 src = Src.SampleLevel(PointSamp, i.uv, 0).rgb;
     float3 g;
-    if (ReplaceCurve != 0)
+    if (ReplaceCurve == 3)
+    {
+        // Cinematic camera on the GAME's tone curve and exposure (depth of field already applied to Src):
+        // lens fringing, then the same grading as grade mode.
+        float2 dir = (i.uv - 0.5) * Aberration * 0.002;
+        float3 c = float3(Src.SampleLevel(LinearSamp, i.uv - dir, 0).r, src.g, Src.SampleLevel(LinearSamp, i.uv + dir, 0).b);
+        c = pow(saturate(c), 2.2) * ExposureScale * WhiteBalance;
+        c = SatVibrance(c);
+        g = pow(saturate(c), 1 / 2.2);
+        float k = Contrast - 1;
+        g = k >= 0 ? lerp(g, g * g * (3 - 2 * g), saturate(k)) : lerp(g, 0.5, saturate(-k) * 0.5);
+    }
+    else if (ReplaceCurve == 2)
+    {
+        // Cinematic camera on the true HDR image: lens fringing, bloom, auto exposure, film curve.
+        float2 dir = (i.uv - 0.5) * Aberration * 0.002;            // 0.5 = about 1 pixel at the screen edge
+        float3 c = float3(Src.SampleLevel(LinearSamp, i.uv - dir, 0).r, src.g, Src.SampleLevel(LinearSamp, i.uv + dir, 0).b);
+        c = max(c, 0);
+        c = lerp(c, max(BloomTex.SampleLevel(LinearSamp, i.uv, 0).rgb, 0) / 6, Bloom);
+        float exposure = AutoExposure > 0.5 ? 0.18 / exp2(ExposureTex.Load(int3(0, 0, 0)).r) : 1;
+        c *= clamp(exposure, 1e-4, 1e4) * ExposureScale * WhiteBalance;
+        c = SatVibrance(c);
+        c = 0.18 * pow(max(c, 0) / 0.18, Contrast);
+        if (Tonemapper == 0)      c = AgX(c, false);
+        else if (Tonemapper == 1) c = Aces(c);
+        else if (Tonemapper == 2) c = Hable(c);
+        else                      c = AgX(c, true);
+        g = pow(c, 1 / 2.2);
+    }
+    else if (ReplaceCurve != 0)
     {
         // Our tonemap of the true HDR image.
         float3 c = max(src, 0) * ExposureScale * WhiteBalance;
         c = SatVibrance(c);
         c = 0.18 * pow(c / 0.18, Contrast);
-        if (Tonemapper == 0)      c = AgX(c);
+        if (Tonemapper == 0)      c = AgX(c, false);
         else if (Tonemapper == 1) c = Aces(c);
-        else                      c = Hable(c);
+        else if (Tonemapper == 2) c = Hable(c);
+        else                      c = AgX(c, true);
         g = pow(c, 1 / 2.2);
     }
     else
@@ -166,6 +209,13 @@ float4 PSMain(VsOut i) : SV_Target
 
     float2 d = (i.uv - 0.5) * float2(1.0, 0.75);
     g *= 1 - Vignette * smoothstep(0.15, 0.75, dot(d, d) * 2.5);
+
+    // Film grain: stronger in the mid-tones, like real film, changing every frame.
+    if (Grain > 0)
+    {
+        float n = Noise(i.pos.xy * 1.7 + (Frame % 1024) * 13.37) + Noise(i.pos.yx * 0.9 + (Frame % 512) * 7.1) - 1;
+        g = max(g + n * Grain * 4 * g * (1 - g), 0);
+    }
 
     // Dither so the final 8-bit image doesn't band in skies and gradients
     g += (Noise(i.pos.xy + (Frame % 64) * 5.588238) - 0.5) / 255.0;
@@ -252,10 +302,39 @@ float4 PSMain(VsOut i) : SV_Target
     private void Apply(GameTexture* hdr, GameTexture* toned)
     {
         var s = Settings;
-        var replace = s.Mode == 1;
+        var replace = s.Mode >= 1;
+        var cine = s.Mode == 2;
 
         nint input;
-        if (replace) input = FullscreenPass.Srv(hdr);
+        nint exposureSrv = 0, bloomSrv = 0;
+        if (cine && !s.CinematicOwnCurve)
+        {
+            // The game's tone curve and auto exposure look right for its content; we add the camera on top.
+            if (!EnsureCopy((ID3D11Texture2D*)toned->D3D11Texture2D)) return;
+            ctx->CopyResource((ID3D11Resource*)copyTex, (ID3D11Resource*)toned->D3D11Texture2D);
+            var rtm = RenderTargetManager.Instance();
+            var cam = RenderInfo.GetRenderCamera();
+            var depth = rtm != null ? rtm->DepthStencil : null;
+            if (!cinematic.Run((nint)copySrv, toned->ActualWidth, toned->ActualHeight, s.AdaptSpeed, false, s,
+                               FullscreenPass.Srv(depth), cam != null ? cam->NearPlane : 0))
+            { Status = "Cinematic camera: " + cinematic.Error; return; }
+            input = cinematic.SourceSrv;
+            exposureSrv = cinematic.ExposureSrv;
+            bloomSrv = cinematic.BloomSrv;
+        }
+        else if (cine)
+        {
+            var rtm = RenderTargetManager.Instance();
+            var cam = RenderInfo.GetRenderCamera();
+            var depth = rtm != null ? rtm->DepthStencil : null;
+            if (!cinematic.Run(FullscreenPass.Srv(hdr), hdr->ActualWidth, hdr->ActualHeight, s.AdaptSpeed, s.Bloom > 0, s,
+                               FullscreenPass.Srv(depth), cam != null ? cam->NearPlane : 0))
+            { Status = "Cinematic camera: " + cinematic.Error; return; }
+            input = cinematic.SourceSrv;
+            exposureSrv = cinematic.ExposureSrv;
+            bloomSrv = cinematic.BloomSrv;
+        }
+        else if (replace) input = FullscreenPass.Srv(hdr);
         else
         {
             if (!EnsureCopy((ID3D11Texture2D*)toned->D3D11Texture2D)) return;
@@ -281,13 +360,15 @@ float4 PSMain(VsOut i) : SV_Target
             Vignette = s.Vignette,
             Split = Split,
             Frame = frame++,
-            ReplaceCurve = replace ? 1 : 0,
+            ReplaceCurve = cine ? (s.CinematicOwnCurve ? 2 : 3) : replace ? 1 : 0,
+            AutoExposure = s.AutoExposure ? 1 : 0,
+            Bloom = Math.Clamp(s.Bloom, 0, 1), Grain = Math.Clamp(s.Grain, 0, 0.2f), Aberration = Math.Clamp(s.Aberration, 0, 5),
         };
-        Span<nint> inputs = stackalloc nint[] { input };
-        if (pass.Draw(toned, inputs, &p))
+        Span<nint> inputs = stackalloc nint[] { input, exposureSrv, bloomSrv };
+        if (pass.Draw(toned, cine ? inputs : inputs[..1], &p))
         {
             appliedThisFrame = true;
-            Status = replace ? "Running (own tonemap)." : "Running (grading the game's tonemap).";
+            Status = cine ? "Running (cinematic camera)." : replace ? "Running (own tonemap)." : "Running (grading the game's tonemap).";
         }
         else Status = "Skipped: " + pass.Error;
     }
@@ -336,6 +417,7 @@ float4 PSMain(VsOut i) : SV_Target
     public void Dispose()
     {
         pass.Dispose();
+        cinematic.Dispose();
         Calibrator.Dispose();
         D3DUtil.Release(ref copySrv);
         D3DUtil.Release(ref copyTex);

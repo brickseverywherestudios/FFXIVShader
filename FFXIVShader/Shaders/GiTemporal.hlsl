@@ -36,6 +36,21 @@ void main(uint2 id : SV_DispatchThreadID)
                 if (abs(info.x - expected) < 0.04 * expected + 0.1)      // same surface as last frame
                 {
                     float4 history = even ? HistoryB[prev] : HistoryA[prev];
+                    if (MaxHistory <= 256)
+                    {
+                        // Clamp to this frame's 5x5 neighbourhood (widened: GI samples are noisy) so a wrong
+                        // or stale history can't drag in light/dark from elsewhere.
+                        float4 lo = current, hi = current;
+                        [unroll] for (int y = -2; y <= 2; y++)
+                        [unroll] for (int x = -2; x <= 2; x++)
+                        {
+                            int2 p = clamp(int2(id) + int2(x, y), int2(0, 0), int2(Width - 1, Height - 1));
+                            float4 c = RawGi[p];
+                            lo = min(lo, c); hi = max(hi, c);
+                        }
+                        float4 pad = (hi - lo) * 0.25;
+                        history = clamp(history, lo - pad, hi + pad);
+                    }
                     histLen = min(info.y + 1, MaxHistory);
                     result = lerp(history, current, 1 / histLen);
                 }

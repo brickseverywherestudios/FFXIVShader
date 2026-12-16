@@ -97,7 +97,11 @@ public sealed unsafe class VolumetricEffect : IDisposable
         public float RayHaze, RayHazeHeight, CloudBlend, CloudNoClamp;
     }
 
-    private const int FlagClouds = 1, FlagSky = 2, FlagMask = 4, FlagSunFix = 8;
+    private const int FlagClouds = 1, FlagSky = 2, FlagMask = 4, FlagSunFix = 8, FlagRealAir = 16;
+    /// <summary>Set by the plugin: our full relight is on, so the old sun/shade tint here must not stack on it.</summary>
+    public static volatile bool GameLightingReplaced;
+    /// <summary>Set by the plugin: the cinematic camera has its own bloom, so ours here is skipped.</summary>
+    public static volatile bool CinematicBloom;
 
     // Shared: constants, view-space reconstruction, sun shadow lookup, haze density.
     private const string Common = @"
@@ -128,7 +132,7 @@ cbuffer Params : register(b0)
     float3 PrevCamPos;
     float RayHaze; float RayHazeHeight; float CloudBlend; float CloudNoClamp;   // temporal blend; photo mode
 };
-static const int FlagClouds = 1, FlagSky = 2, FlagMask = 4, FlagSunFix = 8;
+static const int FlagClouds = 1, FlagSky = 2, FlagMask = 4, FlagSunFix = 8, FlagRealAir = 16;
 static const float SunBlock = 24;
 // Copies of the game's per-cascade constants (rows 0-2: view -> atlas u, v, depth; row 6: distance range) and sun data.
 cbuffer Cascade0 : register(b1) { float4 K0[8]; };
@@ -845,6 +849,18 @@ float4 PSMain(VsOut i) : SV_Target
     float3 sunFar = (TNear - T) * phase * Color * Intensity * sunDim;            // beyond shaft range
     float3 skyLight = (1 - T) * AmbientColor * AmbientIntensity;
     float3 haze = ((sunNear + sunFar) * sunUp + skyLight) * brightness * 2;
+    if ((Flags & FlagRealAir) != 0)
+    {
+        // Real aerial perspective: distant things fade into the colour of the sky at the horizon in that
+        // direction (blue away from the sun, bright and warm towards it, orange at sunset), not a fixed tint.
+        // Sunlight scattered in the air is white at noon and reddens as the sun gets low.
+        float day = smoothstep(-0.04, 0.08, visW.y) * Daylight;
+        float3 horizonDir = normalize(float3(dirW.x, max(dirW.y, 0.03), dirW.z));
+        float3 horizon = SkyRadiance(horizonDir, visW) * SkyToGame();
+        float3 airSky = (1 - T) * lerp(AmbientColor * AmbientIntensity * brightness * 2, horizon * AmbientIntensity, day);
+        float3 airSun = (sunNear + (TNear - T) * phase * Intensity * sunDim) * sunUp * brightness * 2;
+        haze = airSky + airSun;
+    }
 
     float3 glow = Bloom.SampleLevel(LinearSamp, i.uv, 0).rgb / 6 * BloomIntensity;
     return float4(scene * T + haze + glow, 1);
@@ -940,7 +956,7 @@ float4 PSMain(VsOut i) : SV_Target
             Width = width,
             Height = height,
             MaxDistance = Math.Max(5f, s.MaxDistance),
-            Density = Math.Max(0f, s.Density),
+            Density = Math.Max(0f, s.RealAir ? s.AirDensity : s.Density),
             Anisotropy = Math.Clamp(s.Anisotropy, -0.95f, 0.95f),
             Color = s.Color,
             Intensity = Math.Max(0f, s.Intensity),
@@ -950,11 +966,11 @@ float4 PSMain(VsOut i) : SV_Target
             HeightOffset = s.HeightOffset,
             AmbientIntensity = Math.Max(0f, s.AmbientIntensity),
             AmbientColor = s.AmbientColor,
-            RelightStrength = Math.Clamp(s.RelightStrength, 0f, 1f),
+            RelightStrength = GameLightingReplaced ? 0 : Math.Clamp(s.RelightStrength, 0f, 1f),
             SunBoost = Math.Max(0f, s.SunBoost),
             SunTint = s.SunTint,
             ShadowTint = s.ShadowTint,
-            BloomIntensity = Math.Max(0f, s.BloomIntensity),
+            BloomIntensity = CinematicBloom ? 0 : Math.Max(0f, s.BloomIntensity),
             BloomRadius = Math.Max(0.1f, s.BloomRadius),
             Time = (float)clock.Elapsed.TotalSeconds,
             CloudCoverage = Math.Clamp(s.CloudCoverage, 0f, 1f),
@@ -1128,6 +1144,7 @@ float4 PSMain(VsOut i) : SV_Target
         calibValid = true;
         if (UseScreenSunFinder) mp.Flags |= FlagSunFix;
         if (s.SkyEnabled) mp.Flags |= FlagSky;
+        if (s.RealAir) mp.Flags |= FlagRealAir;
         if (!clouds) { historyValid = false; return true; }
 
         // Clouds at half resolution, then the temporal blend.

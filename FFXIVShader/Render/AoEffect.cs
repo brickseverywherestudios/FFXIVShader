@@ -190,6 +190,8 @@ float4 PSMain(VsOut i) : SV_Target
     {
         var s = Settings;
         if (!Ready || !(s.Enabled || ShowAoOnly) || cmd->RenderTargetCount < 1) return;
+        // Our ray-traced lighting has real AO; this screen-space one would darken everything a second time.
+        if (VolumetricEffect.GameLightingReplaced && !ShowAoOnly) return;
         var rtm = RenderTargetManager.Instance();
         if (rtm == null) return;
         var target = cmd->RenderTargets[0].Value;

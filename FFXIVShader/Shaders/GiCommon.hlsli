@@ -25,7 +25,7 @@ cbuffer Params : register(b0)
     float SunStrength; float AmbientStrength; float SkyBrightness; uint LightCount;
     float LocalLightStrength; float EmissiveStrength; float Feedback; uint Flags;
     uint Frame; float MaxHistory; float AoRadius; float MaxDistance;
-    float4 Unused;
+    float RaysPerPixel; float3 Unused3;
 };
 
 cbuffer Pass : register(b1) { uint Iteration; uint StepSize; uint2 PassPad; };

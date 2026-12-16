@@ -30,6 +30,13 @@ public sealed unsafe class PassRecorder : IDisposable
     private readonly Hook<DoSetTargetDelegate>? setTargetHook;
     private readonly Hook<DoClearDelegate>? clearHook;
     private readonly Hook<PresentDelegate>? presentHook;
+    // The originals, kept from creation: while the plugin unloads, the render thread can still be inside a
+    // detour after the hook object is disposed, and Hook.Original then throws (that crashed the game once).
+    private readonly DoSetTargetDelegate? setTargetOriginal;
+    private readonly DoClearDelegate? clearOriginal;
+    private readonly PresentDelegate? presentOriginal;
+    private int inFlight;
+    private volatile bool stopping;
     private readonly string captureDir;
 
     private enum State { Idle, Armed, Recording }
@@ -76,6 +83,9 @@ public sealed unsafe class PassRecorder : IDisposable
             SwapChain.Addresses.Present.Value, PresentDetour, status);
 
         HookStatus = string.Join(", ", status);
+        setTargetOriginal = setTargetHook?.Original;
+        clearOriginal = clearHook?.Original;
+        presentOriginal = presentHook?.Original;
     }
 
     private static Hook<T>? TryHook<T>(string name, nint address, T detour, List<string> status) where T : Delegate
@@ -116,6 +126,20 @@ public sealed unsafe class PassRecorder : IDisposable
 
     private void SetTargetDetour(ImmediateContext* ctx, RenderCommandSetTarget* cmd)
     {
+        Interlocked.Increment(ref inFlight);
+        try
+        {
+            if (!stopping) SetTargetWork(cmd);
+        }
+        finally
+        {
+            setTargetOriginal!(ctx, cmd);
+            Interlocked.Decrement(ref inFlight);
+        }
+    }
+
+    private void SetTargetWork(RenderCommandSetTarget* cmd)
+    {
         setTargetsThisFrame++;
         if (state == State.Recording)
         {
@@ -124,7 +148,6 @@ public sealed unsafe class PassRecorder : IDisposable
         }
         try { BeforeSetTarget?.Invoke(cmd); }
         catch (Exception e) { Plugin.Log.Error(e, "BeforeSetTarget callback"); }
-        setTargetHook!.Original(ctx, cmd);
     }
 
     private void ClearDetour(ImmediateContext* ctx, void* cmd)
@@ -132,10 +155,24 @@ public sealed unsafe class PassRecorder : IDisposable
         clearsThisFrame++;
         if (state == State.Recording)
             events.Add($"#{eventIndex++,4}   Clear");
-        clearHook!.Original(ctx, cmd);
+        clearOriginal!(ctx, cmd);
     }
 
     private void PresentDetour(SwapChain* swapChain)
+    {
+        Interlocked.Increment(ref inFlight);
+        try
+        {
+            if (!stopping) PresentWork();
+        }
+        finally
+        {
+            presentOriginal!(swapChain);
+            Interlocked.Decrement(ref inFlight);
+        }
+    }
+
+    private void PresentWork()
     {
         try
         {
@@ -175,7 +212,6 @@ public sealed unsafe class PassRecorder : IDisposable
         }
         try { BeforePresent?.Invoke(); }
         catch (Exception e) { Plugin.Log.Error(e, "BeforePresent callback"); }
-        presentHook!.Original(swapChain);
     }
 
     private void RecordSetTarget(RenderCommandSetTarget* cmd)
@@ -299,6 +335,14 @@ public sealed unsafe class PassRecorder : IDisposable
 
     public void Dispose()
     {
+        // Stop doing our work, unhook, then wait for any call already inside a detour to leave before the
+        // plugin's effects (which those calls use) are freed.
+        stopping = true;
+        presentHook?.Disable();
+        clearHook?.Disable();
+        setTargetHook?.Disable();
+        var until = Environment.TickCount64 + 2000;
+        while (Volatile.Read(ref inFlight) > 0 && Environment.TickCount64 < until) Thread.Sleep(1);
         presentHook?.Dispose();
         clearHook?.Dispose();
         setTargetHook?.Dispose();

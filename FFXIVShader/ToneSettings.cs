@@ -8,8 +8,12 @@ namespace FFXIVShader;
 [Serializable]
 public class ToneSettings
 {
-    public static readonly string[] TonemapperNames = { "AgX (soft, natural)", "ACES (punchy, filmic)", "Hable (classic filmic)" };
-    public static readonly string[] ModeNames = { "Grade the game's tonemap (recommended)", "Replace the game's tone curve (experimental)" };
+    public static readonly string[] TonemapperNames = { "AgX (soft, natural)", "ACES (punchy, filmic)", "Hable (classic filmic)", "AgX Punchy (cinematic)" };
+    public static readonly string[] ModeNames =
+    {
+        "Grade the game's tonemap", "Replace the game's tone curve (manual exposure)",
+        "Cinematic camera: our film curve, auto exposure, bloom, lens (best with our lighting)",
+    };
 
     /// <summary>0 = keep the game's tone curve and auto-exposure, grade on top; 1 = our own tonemapper.</summary>
     public int Mode = 0;
@@ -34,10 +38,43 @@ public class ToneSettings
     public float Midtones = 1f;
     public float Vignette = 0f;
 
+    // ---- Cinematic camera (Mode 2) ----
+    /// <summary>
+    /// Use our own film curve, exposure and bloom instead of the game's (off: the game's curve, which looked much
+    /// better side by side, with our depth of field, grain, fringing, vignette and grading on top).
+    /// </summary>
+    public bool CinematicOwnCurve = false;
+    /// <summary>Automatic exposure (camera iris / eyes adapting). Exposure (stops) is then an offset.</summary>
+    public bool AutoExposure = true;
+    /// <summary>How quickly exposure adapts, per frame (0.01 slow .. 0.2 fast).</summary>
+    public float AdaptSpeed = 0.03f;
+    /// <summary>Wide soft glow around bright things (0 = none). Ours is added to the game's own bloom.</summary>
+    public float Bloom = 0.03f;
+    /// <summary>Film grain (0 = none).</summary>
+    public float Grain = 0.02f;
+    /// <summary>Lens colour fringing towards the screen edges (0 = none).</summary>
+    public float Aberration = 0.5f;
+    /// <summary>Depth of field: the background (and foreground) blur away from the focus distance.</summary>
+    public bool DepthOfField = true;
+    /// <summary>How strong the blur gets (like a wider lens aperture).</summary>
+    public float DofStrength = 0.6f;
+    /// <summary>Largest blur, in pixels at 1080p.</summary>
+    public float DofMaxBlur = 14f;
+    public static readonly string[] FocusModeNames = { "My character", "Screen centre", "Fixed distance" };
+    /// <summary>0 = focus on your character (third-person camera), 1 = the screen centre, 2 = DofFocus.</summary>
+    public int DofFocusMode = 0;
+    public float DofFocus = 8f;
+    /// <summary>How much brighter out-of-focus highlights get (round "bokeh" lights).</summary>
+    public float Bokeh = 1.0f;
+
     public ToneSettings Clone() => (ToneSettings)MemberwiseClone();
 
     public static readonly IReadOnlyList<(string Name, ToneSettings Settings)> Presets = new List<(string, ToneSettings)>
     {
+        ("Cinematic (FF-style)", new ToneSettings
+        {
+            Mode = 2, Tonemapper = 1, Contrast = 1.0f, Saturation = 1.05f, Vibrance = 0.1f, Vignette = 0.25f,
+        }),
         ("Natural filmic", new ToneSettings
         {
             Tonemapper = 0, Contrast = 1.05f, Saturation = 1.05f, Vibrance = 0.15f, Vignette = 0.15f,

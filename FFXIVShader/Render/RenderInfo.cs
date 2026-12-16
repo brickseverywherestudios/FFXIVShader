@@ -147,12 +147,45 @@ public static unsafe class RenderInfo
         return sb.ToString();
     }
 
+    /// <summary>
+    /// The camera for the frame being rendered. The render thread draws a frame while the game thread is
+    /// already updating the next one, so the LIVE camera can be a frame ahead of the depth buffer we read:
+    /// positions rebuilt from depth are then wrong while the camera turns (worse with distance), which
+    /// showed as dark flickering areas. By default this returns a copy taken on the game thread at the start
+    /// of its update (before the camera moves on). Copies are double-buffered so the render thread never
+    /// reads one being written.
+    /// </summary>
     public static RenderCamera* GetRenderCamera()
+    {
+        if (UseCameraSnapshot && published >= 0) return Snapshot(published);
+        return LiveCamera();
+    }
+
+    public static RenderCamera* LiveCamera()
     {
         var mgr = SceneCameraManager.Instance();
         if (mgr == null) return null;
         var cam = mgr->CurrentCamera;
         return cam == null ? null : cam->RenderCamera;
+    }
+
+    /// <summary>Use the game-thread camera copy (true) or the live camera (false). See GetRenderCamera.</summary>
+    public static volatile bool UseCameraSnapshot = true;
+    /// <summary>Camera to the player's chest, world units (game thread, each update); -1 when unknown.</summary>
+    public static volatile float PlayerFocusDistance = -1;
+
+    private static readonly nint snapshots = (nint)NativeMemory.AllocZeroed((nuint)(sizeof(RenderCamera) * 2));
+    private static volatile int published = -1;
+    private static RenderCamera* Snapshot(int i) => (RenderCamera*)snapshots + i;
+
+    /// <summary>Game thread, at the start of each framework update: copy the camera the last update produced.</summary>
+    public static void SnapshotCamera()
+    {
+        var live = LiveCamera();
+        if (live == null) return;
+        var next = published == 0 ? 1 : 0;
+        Buffer.MemoryCopy(live, Snapshot(next), sizeof(RenderCamera), sizeof(RenderCamera));
+        published = next;
     }
 
     /// <summary>Full text report: device, render targets, camera. Also served over IPC.</summary>

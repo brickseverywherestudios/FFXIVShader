@@ -17,4 +17,6 @@ public class RtShadowSettings
     public float MaxDistance = 3000f;
     /// <summary>Temporal smoothing: frames blended (more = smoother penumbras, slower to follow movement).</summary>
     public int Smoothing = 6;
+    /// <summary>Shadow rays per pixel per frame: more = smoother soft edges and less flicker when moving.</summary>
+    public int RaysPerPixel = 4;
 }

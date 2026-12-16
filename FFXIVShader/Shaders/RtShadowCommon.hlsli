@@ -19,7 +19,7 @@ cbuffer Params : register(b0)
     float3 PrevCamPos; uint HistoryValid;
     float3 SunDir; float ConeTan;             // towards the shadow light (world); tan of the sun's angular radius
     float MaxDistance; uint Frame; float MaxHistory; uint Flags;
-    float Strength; float3 Pad;
+    float Strength; float Samples; float2 Pad;   // Samples = shadow rays per pixel
 };
 
 cbuffer Pass : register(b1) { uint Iteration; uint StepSize; uint2 PassPad; };

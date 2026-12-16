@@ -58,8 +58,10 @@ public sealed class Plugin : IDalamudPlugin
         CharacterDump = new CharacterDump(Path.Combine(PluginInterface.GetPluginConfigDirectory(), "captures"));
         SkyDump = new SkyDump(Path.Combine(PluginInterface.GetPluginConfigDirectory(), "captures"));
         Gi = new GiEffect(Configuration.Gi, RayTest, Volumetric.Sun, Reflection.Lights);
+        Gi.Roughness = Configuration.Reflections;
         RtShadows = new RtShadowEffect(Configuration.RtShadows, RayTest);
         PhotoMode.Enabled = Configuration.PhotoMode;
+        RenderInfo.UseCameraSnapshot = Configuration.CameraSnapshot;
         unsafe
         {
             Recorder.BeforeSetTarget = cmd =>
@@ -141,10 +143,29 @@ public sealed class Plugin : IDalamudPlugin
 
     private void OnFrameworkUpdate(IFramework framework)
     {
+        RenderInfo.SnapshotCamera();
+        VolumetricEffect.GameLightingReplaced = Configuration.Gi.Enabled && Configuration.Gi.Relight;
+        VolumetricEffect.CinematicBloom = Configuration.ToneEnabled && Configuration.Tone.Mode == 2 && Configuration.Tone.CinematicOwnCurve && Configuration.Tone.Bloom > 0;
+        UpdatePlayerFocus();
         CharacterDump.OnFrameworkUpdate();
         SkyDump.OnFrameworkUpdate();
         Reflection.OnFrameworkUpdate(ClientState.TerritoryType, Configuration.Reflections.Enabled || Configuration.Gi.Enabled || Configuration.RtShadows.Enabled);
         RayTest.Capture.OnFrameworkUpdate();
+    }
+
+    /// <summary>Distance from the camera to the player's chest: what the cinematic camera focuses on.</summary>
+    private static unsafe void UpdatePlayerFocus()
+    {
+        var cam = RenderInfo.GetRenderCamera();
+        var control = FFXIVClientStructs.FFXIV.Client.Game.Control.Control.Instance();
+        var player = control != null ? control->LocalPlayer : null;
+        if (cam == null || player == null) { RenderInfo.PlayerFocusDistance = -1; return; }
+        var v = (System.Numerics.Matrix4x4)cam->ViewMatrix;
+        v.M14 = 0; v.M24 = 0; v.M34 = 0; v.M44 = 1;
+        if (!System.Numerics.Matrix4x4.Invert(v, out var inv)) return;
+        var p = ((FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject*)player)->Position;
+        RenderInfo.PlayerFocusDistance = System.Numerics.Vector3.Distance(
+            new System.Numerics.Vector3(inv.M41, inv.M42, inv.M43), new System.Numerics.Vector3(p.X, p.Y + 1.2f, p.Z));
     }
 
     private void OnCommand(string command, string args)

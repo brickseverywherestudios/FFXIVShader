@@ -40,35 +40,46 @@ void main(uint2 id : SV_DispatchThreadID)
     else if (GameDistance[id] < 0) mask = MaskWorld;
 
     uint seed = Hash(id.x * 1973 + id.y * 9277 + Frame * 26699);
-    float3 dir = CosineSample(n, Rand(seed), Rand(seed));
-
-    RayDesc ray;
-    ray.Origin = pos + n * 0.05;
-    ray.Direction = dir;
-    ray.TMin = 0.02;
-    ray.TMax = MaxDistance;
-    RayQuery<RAY_FLAG_NONE> q;
-    q.TraceRayInline(World, RAY_FLAG_NONE, mask, ray);
-    TRACE_WITH_CUTOUTS(q)
-
     float3 sky = SkyColour();
-    float3 radiance;
-    float open = 1;
-    if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+    int rays = clamp((int)RaysPerPixel, 1, 8);
+    float3 radiance = 0;
+    float open = 0;
+    [loop] for (int k = 0; k < rays; k++)
     {
-        float t = q.CommittedRayT();
-        open = t < AoRadius ? 0 : 1;
-        float3 hit = ray.Origin + dir * t;
-        float2 uv; int2 px; float camDist;
-        if (Project(hit, uv, px, camDist) && abs(abs(GameDistance[px]) - camDist) < 0.03 * camDist + 0.15)
+        float3 dir = CosineSample(n, Rand(seed), Rand(seed));
+        RayDesc ray;
+        // Start on the visible side (see RtShadow.hlsl): pulled towards the camera more with distance, so
+        // rays don't start inside our slightly different copy of far terrain (black AO speckles).
+        ray.Origin = pos - viewDir * (dist * 0.004) + n * (0.05 + dist * 0.001);
+        ray.Direction = dir;
+        ray.TMin = 0.02 + dist * 0.001;
+        ray.TMax = MaxDistance;
+        RayQuery<RAY_FLAG_NONE> q;
+        q.TraceRayInline(World, RAY_FLAG_NONE, mask, ray);
+        TRACE_WITH_CUTOUTS(q)
+
+        if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
         {
-            // The game lit this spot (direct light). Add our previous GI there: light bouncing again.
-            float3 hitAlbedo = pow(Albedo[px].rgb, 2.2);
-            radiance = Scene[px].rgb + hitAlbedo * Output[px].rgb * Feedback;
+            float t = q.CommittedRayT();
+            open += smoothstep(0, AoRadius, t);          // soft AO: nearer blockers occlude more
+            float3 hit = ray.Origin + dir * t;
+            float2 uv; int2 px; float camDist;
+            if (Project(hit, uv, px, camDist) && abs(abs(GameDistance[px]) - camDist) < 0.03 * camDist + 0.15)
+            {
+                // The game lit this spot (direct light). Add our previous GI there: light bouncing again.
+                float3 hitAlbedo = pow(Albedo[px].rgb, 2.2);
+                radiance += Scene[px].rgb + hitAlbedo * Output[px].rgb * Feedback;
+            }
+            else radiance += ShadeTraced(q, hit, dir, sky) * AutoScale();
         }
-        else radiance = ShadeTraced(q, hit, dir, sky) * AutoScale();
+        else
+        {
+            radiance += sky * SkyBrightness;                             // open sky
+            open += 1;
+        }
     }
-    else radiance = sky * SkyBrightness;                                // open sky
+    radiance /= rays;
+    open /= rays;
 
     RawGi[id] = float4(min(radiance, 64), open);                        // clamp fireflies
 }

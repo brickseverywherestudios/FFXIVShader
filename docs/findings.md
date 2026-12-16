@@ -242,3 +242,38 @@ skipped, and nameplates/chat/windows drew cleanly on top. This confirms:
   (P22 = 2.27, disk within 8 px), then 0x690 projected to (917, 564) with the game's crescent moon at
   about (890, 580). Followed at 0x6A0 by a bright colour (4.7, 3.0, 3.1), probably the disk/light colour.
 - Daytime (sun) not yet verified for 0x4F0.
+
+## Full relight: where the game's lighting can be replaced (2026-12-15)
+
+From `frame-20261214-233248.txt`: `LightDiffuse` is written by the lighting passes #26-30 (#27 reads
+the sun-shadow mask `Unk48` and `gBuffers[0,1,2,4]`), then #31-32 (via `Unk258`) and #33-37 (half-res
+chain into `Unk260`, added back at #37). The first switch to `UnkE0` after lighting (#38) is the point
+where it is complete; the composite into `Unk68` reads it at #57. `Unk48` is still the sun mask at #38
+(it is reused for something else at #42).
+
+`GiEffect.Relight` works there (built, not yet verified in game): it assumes `LightDiffuse` = surface
+colour (`gBuffers[2]`, sRGB) x diffuse light (a debug checkbox switches that off), fits the game's light per
+frame as ambient `A0 + Ay * n.y` plus sun `S * mask * N.L` over ~770 probes, keeps everything above the
+fitted ambient (sun with our RT shadows, lamps), and replaces the ambient with last frame's ray-traced GI,
+re-projected, applied relative to the scene average GI on top of the game's ambient (v2: the first
+version used absolute GI colour and turned a blue night orange and flat).
+
+v3 (full replacement, built, not yet verified): the game's fitted ambient and sun are discarded; only what
+lies above them (its lamps) is kept. Surfaces are lit by our sun (RT shadow mask x N.L x SunToSky x the open
+sky's GI brightness, coloured like the game's fitted sun, dimmed when the game's sun/ambient ratio is low),
+absolute ray-traced sky + bounce light, and the game's lamps. GI's sky misses now use a remembered sky colour
+(averaged from sky pixels when visible) instead of the whole-scene average when no sky is on screen, which
+is what turned the v1 night scene orange; GI's feedback term is off with the relight (the relit scene
+already carries the bounce).
+
+## Cinematic pipeline (built, not yet verified in game, 2026-12-15)
+
+- Sun shine: `GiEffect` ShineHlsl adds a GGX + Schlick Fresnel sun highlight (roughness from `gBuffers[1]`,
+  the reflections' channel/scale) into `LightSpecular` at the same point as the relight, scaled to our sun.
+- Cinematic tone mode (`ToneSettings.Mode = 2`, `Render/CinematicPost.cs`), at the game's tonemap pass on
+  `Unk68`: auto-focus (centre, harmonic mean) + single-pass golden-spiral bokeh DOF, centre-weighted log
+  auto-exposure adapted in log space, 6-level 13-tap bloom (Karis-weighted first step), then lens fringing,
+  AgX "Punchy" curve, grading, grain.
+- Atmosphere: `RealAir` haze uses the physical sky's horizon radiance in the view direction (day) and a
+  ~10x thinner default density; the volumetric effect's old sun/shade tint is forced off while the full
+  relight runs (it was stacking a warm tint on top), and its bloom is off while the cinematic camera blooms.

@@ -1,3 +1,4 @@
+using System.Linq;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -107,7 +108,7 @@ public sealed class DebugWindow : Window
             cfg.Volumetric = vol;
             plugin.Volumetric.Settings = vol;
 
-            var tone = ToneSettings.Presets[2].Settings.Clone(); // Golden hour
+            var tone = ToneSettings.Presets.First(x => x.Name == "Golden hour").Settings.Clone();
             tone.Mode = 0;                                       // grade the game's own tonemap
             cfg.Tone = tone;
             plugin.ToneMap.Settings = tone;
@@ -134,6 +135,14 @@ public sealed class DebugWindow : Window
         ImGui.TextDisabled(!PhotoMode.Enabled ? "" : PhotoMode.Active
             ? $"accumulating: {PhotoMode.StillFrames} frames{(PhotoMode.StillFrames >= 256 ? " (clean: take the screenshot)" : "")}"
             : "waiting for the camera to stop");
+        var snap = RenderInfo.UseCameraSnapshot;
+        if (ImGui.Checkbox("Camera timing fix (use the game-update camera, not the live one)", ref snap))
+        {
+            RenderInfo.UseCameraSnapshot = snap;
+            plugin.Configuration.CameraSnapshot = snap;
+            plugin.Configuration.Save();
+        }
+        ImGui.TextDisabled("If ray-traced effects flicker dark while turning the camera, compare this on and off.");
         ImGui.Separator();
         DrawRtShadows();
         ImGui.Separator();
@@ -174,6 +183,9 @@ public sealed class DebugWindow : Window
         ImGui.SetNextItemWidth(w);
         ImGui.SliderInt("Smoothing (frames)##rts", ref s.Smoothing, 1, 32);
         SaveWhenDone(cfg);
+        ImGui.SetNextItemWidth(w);
+        ImGui.SliderInt("Rays per pixel##rts", ref s.RaysPerPixel, 1, 16);
+        SaveWhenDone(cfg);
     }
 
     private void DrawGi()
@@ -197,14 +209,44 @@ public sealed class DebugWindow : Window
         }
         ImGui.SameLine();
         ImGui.TextDisabled(gi.Status);
-        if (s.Additive) Slider("Bounced light (additive)##gi", ref s.AdditiveStrength, 0f, 2f, w, cfg);
-        else Slider("Bounced light##gi", ref s.Strength, 0f, 2f, w, cfg);
-        if (ImGui.Checkbox("Physically additive (brighter; doubles up with the game's own ambient light)##gi", ref s.Additive)) cfg.Save();
-        Slider("Ambient occlusion##gi", ref s.AoStrength, 0f, 1f, w, cfg);
+
+        if (ImGui.Checkbox("Replace the game's lighting with ours (sun, ray-traced sky + bounce, lamps)##gi", ref s.Relight)) cfg.Save();
+        if (s.Relight)
+        {
+            ImGui.Indent();
+            ImGui.TextDisabled(gi.RelightStatus);
+            Slider("Our lighting (0 = the game's, 1 = ours)##gi", ref s.RelightStrength, 0f, 1f, w, cfg);
+            Slider("Sun vs shade contrast (sun x times the sky)##gi", ref s.SunToSky, 1f, 15f, w, cfg);
+            Slider("Sun##gi", ref s.RelightSun, 0f, 3f, w, cfg);
+            Slider("Sun colour (0 = white, 1 = the game's warm tint)##gi", ref s.SunTint, 0f, 1.5f, w, cfg);
+            Slider("Sun shine on surfaces (highlights, rims)##gi", ref s.Shine, 0f, 3f, w, cfg);
+            Slider("Sky + bounce light##gi", ref s.RelightAmbient, 0f, 3f, w, cfg);
+            Slider("Sky/bounce colour strength##gi", ref s.RelightAmbientColour, 0f, 3f, w, cfg);
+            Slider("Lamps, torches, crystals##gi", ref s.RelightLamps, 0f, 3f, w, cfg);
+            if (ImGui.TreeNode("Relight debug##gi"))
+            {
+                if (ImGui.Checkbox("The game's lighting buffer includes surface colour##gi", ref s.LightingHasAlbedo)) cfg.Save();
+                ImGui.SetNextItemWidth(w);
+                var views = new[] { "Off", "Sky + bounce light only", "Sun only", "Lamps only", "Re-projection (green = ok, red = fallback)" };
+                ImGui.Combo("View##relightdbg", ref s.RelightDebug, views, views.Length);
+                ImGui.TreePop();
+            }
+            ImGui.Unindent();
+        }
+        else
+        {
+            if (s.Additive) Slider("Bounced light (additive)##gi", ref s.AdditiveStrength, 0f, 2f, w, cfg);
+            else Slider("Bounced light##gi", ref s.Strength, 0f, 2f, w, cfg);
+            if (ImGui.Checkbox("Physically additive (brighter; doubles up with the game's own ambient light)##gi", ref s.Additive)) cfg.Save();
+            Slider("Ambient occlusion##gi", ref s.AoStrength, 0f, 1f, w, cfg);
+        }
         Slider("AO reach (world units)##gi", ref s.AoRadius, 0.2f, 10f, w, cfg);
         Slider("Multi-bounce (feedback)##gi", ref s.Feedback, 0f, 0.95f, w, cfg);
         ImGui.SetNextItemWidth(w);
         ImGui.SliderInt("Smoothing (frames)##gi", ref s.MaxHistory, 1, 128);
+        SaveWhenDone(cfg);
+        ImGui.SetNextItemWidth(w);
+        ImGui.SliderInt("Rays per pixel##gi", ref s.RaysPerPixel, 1, 8);
         SaveWhenDone(cfg);
         DrawCharacterToggle("gi");
         if (ImGui.TreeNode("Lighting of hidden surfaces##gi"))
@@ -366,6 +408,13 @@ public sealed class DebugWindow : Window
             ImGui.TreePop();
         }
 
+        if (ImGui.Checkbox("Real air: distance fades into the sky's colour (not a fixed haze)##vol", ref s.RealAir)) cfg.Save();
+        if (s.RealAir)
+        {
+            ImGui.SetNextItemWidth(w);
+            ImGui.SliderFloat("Air thickness (clear .. hazy)##vol", ref s.AirDensity, 0.0001f, 0.01f, "%.5f", ImGuiSliderFlags.Logarithmic);
+            SaveWhenDone(cfg);
+        }
         if (ImGui.TreeNode("Haze##vol"))
         {
             ImGui.SetNextItemWidth(w);
@@ -490,6 +539,16 @@ public sealed class DebugWindow : Window
         ImGui.SameLine();
         ImGui.TextDisabled(tone.Calibrator.Status);
 
+        if (ImGui.Button("One click: cinematic camera (film curve, auto exposure, bloom, depth of field)"))
+        {
+            s = ToneSettings.Presets.First(x => x.Name == "Cinematic (FF-style)").Settings.Clone();
+            cfg.Tone = s;
+            tone.Settings = s;
+            tone.Enabled = true;
+            cfg.ToneEnabled = true;
+            cfg.Save();
+        }
+
         ImGui.Separator();
         ImGui.Text("Preset:");
         foreach (var (name, preset) in ToneSettings.Presets)
@@ -497,10 +556,10 @@ public sealed class DebugWindow : Window
             ImGui.SameLine();
             if (ImGui.Button(name))
             {
-                // Keep the mode: presets describe a look, not which pipeline to use.
+                // Keep the mode: presets describe a look, not which pipeline to use (except the cinematic one).
                 var mode = s.Mode;
                 s = preset.Clone();
-                s.Mode = mode;
+                if (preset.Mode != 2) s.Mode = mode;
                 cfg.Tone = s;
                 tone.Settings = s;
                 cfg.Save();
@@ -512,12 +571,36 @@ public sealed class DebugWindow : Window
         ImGui.SetNextItemWidth(w);
         ImGui.Combo("Mode", ref s.Mode, ToneSettings.ModeNames, ToneSettings.ModeNames.Length);
         SaveWhenDone(cfg);
-        if (s.Mode == 1)
+        if (s.Mode == 2 && ImGui.Checkbox("Use our own film curve, exposure and bloom (off = the game's)##cine", ref s.CinematicOwnCurve)) cfg.Save();
+        if (s.Mode == 1 || (s.Mode == 2 && s.CinematicOwnCurve))
         {
             ImGui.SetNextItemWidth(w);
             ImGui.Combo("Tonemapper", ref s.Tonemapper, ToneSettings.TonemapperNames, ToneSettings.TonemapperNames.Length);
             SaveWhenDone(cfg);
-            ImGui.TextDisabled("Exposure is manual in this mode: the game's auto-exposure isn't applied yet.");
+            if (s.Mode == 1) ImGui.TextDisabled("Exposure is manual in this mode: the game's auto-exposure isn't applied yet.");
+        }
+        if (s.Mode == 2)
+        {
+            if (s.CinematicOwnCurve)
+            {
+                if (ImGui.Checkbox("Auto exposure##cine", ref s.AutoExposure)) cfg.Save();
+                if (s.AutoExposure) Slider("Exposure adapt speed##cine", ref s.AdaptSpeed, 0.005f, 0.2f, w, cfg);
+                Slider("Bloom (soft glow)##cine", ref s.Bloom, 0f, 0.5f, w, cfg);
+            }
+            Slider("Film grain##cine", ref s.Grain, 0f, 0.1f, w, cfg);
+            Slider("Lens colour fringing##cine", ref s.Aberration, 0f, 3f, w, cfg);
+            if (ImGui.Checkbox("Depth of field (blur away from the focus)##cine", ref s.DepthOfField)) cfg.Save();
+            if (s.DepthOfField)
+            {
+                ImGui.Indent();
+                Slider("Blur strength (aperture)##cine", ref s.DofStrength, 0f, 5f, w, cfg);
+                Slider("Largest blur (pixels)##cine", ref s.DofMaxBlur, 2f, 40f, w, cfg);
+                Slider("Bokeh (bright round lights)##cine", ref s.Bokeh, 0f, 3f, w, cfg);
+                ImGui.SetNextItemWidth(w);
+                if (ImGui.Combo("Focus on##cine", ref s.DofFocusMode, ToneSettings.FocusModeNames, ToneSettings.FocusModeNames.Length)) cfg.Save();
+                if (s.DofFocusMode == 2) Slider("Focus distance (world units)##cine", ref s.DofFocus, 0.5f, 200f, w, cfg);
+                ImGui.Unindent();
+            }
         }
         Slider("Exposure (stops)", ref s.Exposure, -3f, 3f, w, cfg);
         Slider("Contrast", ref s.Contrast, 0.5f, 2f, w, cfg);

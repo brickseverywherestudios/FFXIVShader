@@ -13,7 +13,7 @@ public class Configuration : IPluginConfiguration
 
     /// <summary>Our tonemap + colour grading replaces the game's.</summary>
     public bool ToneEnabled { get; set; } = false;
-    public ToneSettings Tone { get; set; } = ToneSettings.Presets[1].Settings.Clone();
+    public ToneSettings Tone { get; set; } = ToneSettings.Presets[0].Settings.Clone();
 
     public AoSettings Ao { get; set; } = new();
     public VolumetricSettings Volumetric { get; set; } = new();
@@ -22,6 +22,8 @@ public class Configuration : IPluginConfiguration
     public RtShadowSettings RtShadows { get; set; } = new();
     /// <summary>Accumulate for a clean, maximum-quality image while the camera is still.</summary>
     public bool PhotoMode { get; set; } = false;
+    /// <summary>Use the camera copied at the start of the game update (fixes flicker while turning).</summary>
+    public bool CameraSnapshot { get; set; } = true;
 
     /// <summary>Put your own character (posed live) into the ray-traced scene: reflections and GI.</summary>
     public bool RtCharacter { get; set; } = true;

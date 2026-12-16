@@ -209,7 +209,7 @@ void main(uint2 id : SV_DispatchThreadID)
     weight = max(weight, max(wet * water * 0.45, puddle * water * WaterStrength));
     if (weight < 0.002 && darken > 0.999) return;
 
-    float3 colour = weight >= 0.002 ? ReflectedColour(id, pos + rn * 0.05, r) : 0;
+    float3 colour = weight >= 0.002 ? ReflectedColour(id, pos - dir * (dist * 0.004) + rn * (0.05 + dist * 0.001), r) : 0;
     // The composite blends scene*(1-a) + rgb*a; fold the darkening in: scene*darken*(1-w) + colour*w.
     float a = 1 - darken * (1 - weight);
     WriteRaw(id, a > 1e-4 ? colour * weight / a : 0, a, rough);

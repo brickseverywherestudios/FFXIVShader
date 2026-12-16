@@ -67,7 +67,7 @@ public sealed unsafe class RtShadowEffect : IDisposable
         public Vector3 PrevCamPos; public uint HistoryValid;
         public Vector3 SunDir; public float ConeTan;
         public float MaxDistance; public uint Frame; public float MaxHistory; public uint Flags;
-        public float Strength; public Vector3 Pad;
+        public float Strength, Samples; public Vector2 Pad;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -184,6 +184,7 @@ float4 PSMain(VsOut i) : SV_Target { return Src.SampleLevel(LinearSamp, i.uv, 0)
             MaxDistance = Math.Max(10, s.MaxDistance), Frame = frame,
             MaxHistory = PhotoMode.History(Math.Clamp(s.Smoothing, 1, 64), 512), Flags = s.KeepGameShadows ? 1u : 0,
             Strength = Math.Clamp(s.Strength, 0, 1),
+            Samples = Math.Clamp(s.RaysPerPixel, 1, 16),
         };
         var list = bridge.Begin();
         var slot = bridge.CurrentSlot;
