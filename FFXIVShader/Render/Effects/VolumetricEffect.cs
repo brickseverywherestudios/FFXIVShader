@@ -677,6 +677,13 @@ float4 PSMain(VsOut i) : SV_Target
 
     /// <summary>Set by the plugin: the path tracer wants the sky map and sun light.</summary>
     public static volatile bool WantSkyEnvironment;
+    /// <summary>For our own renderer (<see cref="CoreRenderer"/>): the sky, sun and moon at a fixed brightness of ours
+    /// instead of one measured from the game's sky pixels. The sky scale is one number for all colours, near what the
+    /// measurements gave by day (0.4; 0.057 at dusk), so that water and effects, which the game still draws, sit at a fitting brightness.</summary>
+    public static volatile bool FixedLight;
+    private const float FixedSkyScale = 0.4f;
+    private static readonly Vector3 FixedNightSky = new(0.020f, 0.032f, 0.055f);
+    private bool wasFixed;
     private readonly FullscreenPass skyEnvPass, sunLightPass;
     private readonly OwnTexture skyEnv = new(DXGI_FORMAT_R16G16B16A16_FLOAT), sunLight = new(DXGI_FORMAT_R16G16B16A16_FLOAT);
     private bool envValid;
@@ -732,7 +739,7 @@ float4 PSMain(VsOut i) : SV_Target
             }
             return;
         }
-        if (--calibReadCountdown > 0 || !calibValid) return;
+        if (FixedLight || --calibReadCountdown > 0 || !calibValid) return;
         calibReadCountdown = 60;
         if (calibStaging == null)
         {
@@ -1213,7 +1220,21 @@ float4 PSMain(VsOut i) : SV_Target
         var cp = mp;
         cp.Reset = fresh ? 1 : 0;
         Span<nint> calibIn = stackalloc nint[] { depthSrv, atlas, (nint)sceneCopy.Srv };
-        if (!calibPass.Draw(calib, calibIn, &cp, cbs)) { Status = "Sky calibration: " + calibPass.Error; return false; }
+        if (FixedLight)
+        {
+            var data = stackalloc Half[8]
+            {
+                (Half)FixedNightSky.X, (Half)FixedNightSky.Y, (Half)FixedNightSky.Z, (Half)1,
+                (Half)FixedSkyScale, (Half)FixedSkyScale, (Half)FixedSkyScale, (Half)1,
+            };
+            ctx->UpdateSubresource((ID3D11Resource*)calib.Texture, 0, null, data, 16, 16);
+            wasFixed = true;
+        }
+        else
+        {
+            if (wasFixed) { cp.Reset = 1; wasFixed = false; SeedCalibration(); }
+            if (!calibPass.Draw(calib, calibIn, &cp, cbs)) { Status = "Sky calibration: " + calibPass.Error; return false; }
+        }
         calibValid = true;
         if (s.SkyEnabled) mp.Flags |= FlagSky;
         if (s.RealAir) mp.Flags |= FlagRealAir;

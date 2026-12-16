@@ -12,6 +12,26 @@ public sealed partial class DebugWindow
 {
     private static readonly Vector4 Heading = new(1f, 0.85f, 0.5f, 1f);
 
+    /// <summary>Our own renderer: above the tabs, because it replaces most of what is in them.</summary>
+    private void DrawCore()
+    {
+        var cfg = plugin.Configuration;
+        var s = cfg.Core;
+        if (ImGui.Checkbox("New renderer (being built; also /fxshader new)", ref s.Enabled)) cfg.Save();
+        if (!s.Enabled) return;
+        ImGui.SameLine();
+        ImGui.TextDisabled(plugin.Core.Status);
+        ImGui.SetNextItemWidth(200);
+        ImGui.SliderInt("Quality (light paths per pixel)##core", ref s.Paths, 1, 8);
+        if (ImGui.IsItemDeactivatedAfterEdit()) cfg.Save();
+        ImGui.SetNextItemWidth(200);
+        ImGui.Combo("Look at##core", ref s.View, new[] { "The picture", "Before NVIDIA's clean-up", "Surface colours", "Surface directions", "Hair-edge layer", "Light only" }, 6);
+        ImGui.SameLine();
+        ImGui.Checkbox("Lights off (solid things must turn black)##core", ref s.LightsOff);
+        ImGui.TextWrapped(plugin.Core.Numbers);
+        ImGui.Separator();
+    }
+
     private void DrawDiagnostics()
     {
         var rt = plugin.Scene;

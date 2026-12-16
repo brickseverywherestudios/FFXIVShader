@@ -38,6 +38,7 @@ public sealed partial class DebugWindow : Window
             plugin.Configuration.MasterEnabled = master;
             plugin.Configuration.Save();
         }
+        DrawCore();
 
         using (var tabs = ImRaii.TabBar("tabs"))
         {

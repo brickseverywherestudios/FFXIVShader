@@ -91,6 +91,34 @@ rewritten. A new repo would not remove any problem that deleting this block does
   - NVIDIA's four files live in `pluginConfigs/FFXIVShader/nvidia`, not in this repository: `sl.interposer.dll`,
     `sl.common.dll`, `sl.dlss_d.dll`, `nvngx_dlssd.dll`.
 
+## Milestone 2 so far (2026-12-15): first version running, owner testing
+
+`Render/Core/CoreRenderer.cs` + `Shaders/Core.hlsl`, switch "New renderer" above the tabs or `/fxshader new`. While it is
+on, the old lighting effects do not run; `VolumetricEffect` (sky, clouds, haze) and `ToneMapEffect` (camera) still do.
+- **Black test passed:** lights off, the brightest solid pixel read back from the graphics card is exactly 0.
+- Seen in Limsa: rain at 10:00-11:20, clear sky at 13:00-14:00. **Not judged yet:** sunset, night, and the picture in
+  motion (screenshots right after a camera turn came out blank).
+- Frame time at 1920x1080 (whole game, rainy Limsa): 16.2 ms with 1 light path per pixel, 19 with 2 (default), 27 with 4.
+- **Our own light scale:** `VolumetricEffect.FixedLight` uses constants (sky 0.4, night sky colour) in place of the
+  measurement. 0.4 is near what the measurements gave by day; the 0.057 in the saved settings was from dusk.
+- **Overcast light:** our drawn clouds scatter light once and come out far too dark, so shade was black in the rain. A
+  third of the sunlight the clouds take now arrives as even, neutral sky light (`CloudsTake` in Core.hlsl).
+- **Hair-edge layer:** all its alpha channels hold transparency, not a material type. On the owner's hair it is mostly 0
+  or 1, with soft values only at the rims. Each frame a pixel is hair or background at random by that value.
+- **Sunshine (owner: "overexposed", "already better than everything we had").** Cause: the picture still went through the
+  GAME's exposure and tone curve, made for its flatter light. Now `ToneMapEffect.OurPicture`: our own metering and the
+  AgX film curve while our renderer shows the picture (+0.6 stops, contrast x1.3, saturation x1.25, chosen by eye at
+  13:00 in Limsa). The owner's focus, vignette and colour settings still apply on top.
+- Sun against blue sky, integrated from our own sky formula: sky light on the ground is 25% of the sun's at 25 degrees
+  sun height, 14% at 45, 11% at 70. Plausible for a clear sky, so it was left alone.
+- **Black lines on the character:** our posed copy does not line up exactly with the drawn body, so rays near its rims
+  started inside the copy. They now start from the copy's surface when that lies up to 0.3 in front. Thin slivers are
+  left in places (behind the shoulder, between hair strands); the real cure is a better matching pose.
+- **Surfaces seen from behind** (cloth lining) were black: the game stores the direction of their front, now flipped.
+- Known gaps: no lamps (milestone 4), so nights are only moonlight and glow; other players cast no shadows (5); rain
+  does not make the ground wet (6); hair edges in front of the sky are still the game's; outdoors only.
+- Still to do here: judge it side by side in all light, then delete the old lighting block.
+
 ## Milestones
 
 **0. Checkpoint.** Commit today's work as it is. It is all uncommitted since `2dd0264`.

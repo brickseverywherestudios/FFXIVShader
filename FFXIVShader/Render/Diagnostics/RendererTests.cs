@@ -25,9 +25,11 @@ public sealed unsafe class RendererTests : IDisposable
     public volatile int CutPoint;
     public string Status { get; private set; } = "Off.";
 
-    public readonly RayReconstructionTest Reconstruction;
+    private readonly CoreRenderer core;
+    /// <summary>"core master 1": the plugin's main switch.</summary>
+    public Action<bool>? Master;
     /// <summary>A test is replacing the picture: our normal effects stand down.</summary>
-    public bool Active => CutPoint != 0 || Reconstruction.Mode != 0;
+    public bool Active => CutPoint != 0;
     public readonly SceneCut Cut = new();
     private int testFrames;
     private readonly System.Diagnostics.Stopwatch testClock = new();
@@ -75,9 +77,9 @@ float4 PSMain(VsOut i) : SV_Target
     return float4(float3(1, 0, 1) * (0.25 + 0.15 * n.y), 1);                     // lighter on top, so shapes stay readable
 }";
 
-    public RendererTests(string capturesDir, RtScene rt, string nvidiaFolder)
+    public RendererTests(string capturesDir, CoreRenderer core)
     {
-        Reconstruction = new RayReconstructionTest(rt, nvidiaFolder, capturesDir);
+        this.core = core;
         this.capturesDir = capturesDir;
         commandFile = Path.Combine(capturesDir, "run.txt");
         dump = new ShadowDump(capturesDir, "motion");
@@ -102,7 +104,7 @@ float4 PSMain(VsOut i) : SV_Target
                     SetCut(c);
                 }
                 else if (w.Length == 1 && w[0] == "motion") motionRequested = true;
-                else if (w.Length == 2 && w[0] == "rr" && int.TryParse(w[1], out var m)) SetReconstruction(m);
+                else if (w.Length == 3 && w[0] == "core" && int.TryParse(w[2], out var n)) SetCore(w[1], n);
             }
         }
         catch (Exception e) { Plugin.Log.Debug("run.txt: " + e.Message); }
@@ -124,12 +126,18 @@ float4 PSMain(VsOut i) : SV_Target
         return result;
     }
 
-    /// <summary>0 = off, 1 = show the artificial grain, 2 = show it repaired.</summary>
-    public void SetReconstruction(int mode)
+    /// <summary>"core on 1", "core view 5", "core lightsoff 1", "core paths 4". Logs how the state before did.</summary>
+    private void SetCore(string what, int n)
     {
+        var s = core.Settings;
         if (testFrames > 0)
-            Plugin.Log.Information($"RR mode {Reconstruction.Mode}: {testFrames} frames, {testClock.Elapsed.TotalMilliseconds / testFrames:0.00} ms per frame. {Reconstruction.Status}");
-        Reconstruction.Mode = Math.Clamp(mode, 0, 2);
+            Plugin.Log.Information($"Core {(s.Enabled ? "on" : "off")}, view {s.View}, paths {s.Paths}, lights {(s.LightsOff ? "OFF" : "on")}: " +
+                                   $"{testClock.Elapsed.TotalMilliseconds / testFrames:0.00} ms per frame. {core.Status} {core.Numbers}");
+        if (what == "on") s.Enabled = n != 0;
+        else if (what == "master") Master?.Invoke(n != 0);
+        else if (what == "view") s.View = n;
+        else if (what == "lightsoff") s.LightsOff = n != 0;
+        else if (what == "paths") s.Paths = n;
         testFrames = 0;
         testClock.Restart();
     }
@@ -151,7 +159,6 @@ float4 PSMain(VsOut i) : SV_Target
         }
 
         var moment = Cut.OnSetTarget(rtm, target);
-        if (moment && Reconstruction.Mode != 0 && scene != null) Reconstruction.Run(rtm, scene);
 
         if (CutPoint != 0 && !painted && scene != null)
         {
@@ -194,7 +201,6 @@ float4 PSMain(VsOut i) : SV_Target
         seeThroughLit = painted = cameraTaken = false;
         Cut.OnPresent();
         testFrames++;
-        Reconstruction.OnPresent();
         previousTarget = 0;
         if (!dump.HasPending) return;
         D3DUtil.GetGameDevice(out var ctx, out var device);
@@ -271,7 +277,6 @@ float4 PSMain(VsOut i) : SV_Target
 
     public void Dispose()
     {
-        Reconstruction.Dispose();
         pass.Dispose();
     }
 }

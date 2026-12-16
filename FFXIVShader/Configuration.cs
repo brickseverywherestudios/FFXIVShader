@@ -11,6 +11,9 @@ public class Configuration : IPluginConfiguration
     /// <summary>Master switch: off = the game's own picture, untouched (for comparing). "/fxshader toggle".</summary>
     public bool MasterEnabled { get; set; } = true;
 
+    /// <summary>Our own renderer (docs/renderer-plan.md). "/fxshader new".</summary>
+    public CoreSettings Core { get; set; } = new();
+
     /// <summary>Open the debug window automatically when the plugin loads.</summary>
     public bool OpenDebugOnLoad { get; set; } = true;
 

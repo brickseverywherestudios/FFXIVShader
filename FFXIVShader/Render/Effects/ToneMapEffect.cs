@@ -31,6 +31,11 @@ public sealed unsafe class ToneMapEffect : IDisposable
     public volatile bool Enabled;
     /// <summary>Read on the render thread every frame; edited by the UI.</summary>
     public ToneSettings Settings;
+    /// <summary>The picture is our renderer's (<see cref="CoreRenderer"/>): always our own exposure and film curve (AgX,
+    /// which rolls bright areas off softly). The game's curve is made for the game's much flatter light and burns real
+    /// sunlight to white. Focus, vignette, grain and colour settings still apply.</summary>
+    public static volatile bool OurPicture;
+
     /// <summary>0 = whole screen ours; 0.5 = left half shows the game's original for comparison.</summary>
     public volatile float Split;
 
@@ -239,7 +244,7 @@ float4 PSMain(VsOut i) : SV_Target
         previousTarget = cmd->RenderTargetCount >= 1 ? (nint)cmd->RenderTargets[0].Value : 0;
 
         var calibrate = Calibrator.Requested;
-        if (!pass.Ready || ctx == null || !(Enabled || calibrate) || doneThisFrame) return;
+        if (!pass.Ready || ctx == null || !(Enabled || OurPicture || calibrate) || doneThisFrame) return;
 
         var rtm = RenderTargetManager.Instance();
         if (rtm == null) return;
@@ -259,7 +264,7 @@ float4 PSMain(VsOut i) : SV_Target
                     ("GameTonemapped_Unk258", (nint)toned->D3D11Texture2D),
                     ("GameToneCurve", (nint)curve));
             }
-            if (Enabled) Apply(hdr, toned);
+            if (Enabled || OurPicture) Apply(hdr, toned);
         }
         finally
         {
@@ -302,12 +307,14 @@ float4 PSMain(VsOut i) : SV_Target
     private void Apply(GameTexture* hdr, GameTexture* toned)
     {
         var s = Settings;
-        var replace = s.Mode >= 1;
-        var cine = s.Mode == 2;
+        var ours = OurPicture;
+        var replace = s.Mode >= 1 || ours;
+        var cine = s.Mode == 2 || ours;
+        var ownCurve = s.CinematicOwnCurve || ours;
 
         nint input;
         nint exposureSrv = 0, bloomSrv = 0;
-        if (cine && !s.CinematicOwnCurve)
+        if (cine && !ownCurve)
         {
             // The game's tone curve and auto exposure look right for its content; we add the camera on top.
             if (!EnsureCopy((ID3D11Texture2D*)toned->D3D11Texture2D)) return;
@@ -348,20 +355,20 @@ float4 PSMain(VsOut i) : SV_Target
 
         var p = new Params
         {
-            ExposureScale = MathF.Pow(2f, s.Exposure),
-            Contrast = s.Contrast,
-            Saturation = s.Saturation,
+            ExposureScale = MathF.Pow(2f, s.Exposure + (ours ? 0.6f : 0)),
+            Contrast = ours ? s.Contrast * 1.3f : s.Contrast,             // plain AgX is flat and pale on its own
+            Saturation = ours ? s.Saturation * 1.25f : s.Saturation,
             Vibrance = s.Vibrance,
             WhiteBalance = wb,
-            Tonemapper = s.Tonemapper,
+            Tonemapper = ours ? 0 : s.Tonemapper,
             Lift = (s.ShadowTint - new Vector3(0.5f)) * 0.2f,
             Gain = Vector3.One + (s.HighlightTint - new Vector3(0.5f)) * 0.5f,
             Midtones = Math.Max(0.1f, s.Midtones),
             Vignette = s.Vignette,
             Split = Split,
             Frame = frame++,
-            ReplaceCurve = cine ? (s.CinematicOwnCurve ? 2 : 3) : replace ? 1 : 0,
-            AutoExposure = s.AutoExposure ? 1 : 0,
+            ReplaceCurve = cine ? (ownCurve ? 2 : 3) : replace ? 1 : 0,
+            AutoExposure = s.AutoExposure || ours ? 1 : 0,
             Bloom = Math.Clamp(s.Bloom, 0, 1), Grain = Math.Clamp(s.Grain, 0, 0.2f), Aberration = Math.Clamp(s.Aberration, 0, 5),
         };
         Span<nint> inputs = stackalloc nint[] { input, exposureSrv, bloomSrv };
@@ -410,7 +417,7 @@ float4 PSMain(VsOut i) : SV_Target
         previousTarget = 0;
         Calibrator.ReadbackIfPending();
         if (!pass.Ready) return;
-        if (!Enabled) Status = "Off.";
+        if (!Enabled && !OurPicture) Status = "Off.";
         else if (!AppliedLastFrame) Status = "Enabled, but the game's tonemap pass was not seen this frame (loading screen, cutscene?).";
     }
 

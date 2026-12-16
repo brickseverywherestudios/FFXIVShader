@@ -36,6 +36,7 @@ public sealed class Plugin : IDalamudPlugin
     public WorldCheckView WorldCheck { get; }
     public MaterialView Materials { get; }
     public RendererTests Tests { get; }
+    public CoreRenderer Core { get; }
     public ReflectionEffect Reflection { get; }
     public GiEffect Gi { get; }
     public PathTracerEffect PathTracer { get; }
@@ -74,8 +75,9 @@ public sealed class Plugin : IDalamudPlugin
         RtShadows.PathTraced = PathTracer;
         WorldCheck = new WorldCheckView(Scene);
         Materials = new MaterialView();
-        Tests = new RendererTests(Path.Combine(PluginInterface.GetPluginConfigDirectory(), "captures"), Scene,
-                                  Path.Combine(PluginInterface.GetPluginConfigDirectory(), "nvidia"));
+        Core = new CoreRenderer(Configuration.Core, Scene, Volumetric, Path.Combine(PluginInterface.GetPluginConfigDirectory(), "nvidia"),
+                                Path.Combine(PluginInterface.GetPluginConfigDirectory(), "captures"));
+        Tests = new RendererTests(Path.Combine(PluginInterface.GetPluginConfigDirectory(), "captures"), Core) { Master = on => Configuration.MasterEnabled = on };
         PhotoMode.Enabled = Configuration.PhotoMode;
         RenderInfo.UseCameraSnapshot = Configuration.CameraSnapshot;
         unsafe
@@ -86,6 +88,15 @@ public sealed class Plugin : IDalamudPlugin
                 if (Tests.Active) return;                   // a test shows the game alone
                 if (!Configuration.MasterEnabled) return;   // master switch off: the game's own picture
                 CharacterDump.OnSetTarget(cmd);
+                if (Configuration.Core.Enabled)
+                {
+                    Core.OnSetTarget(cmd);                  // our renderer: replaces the solid picture before the water
+                    Volumetric.OnSetTarget(cmd);            // sky, clouds, haze over it
+                    ToneMap.OnSetTarget(cmd);               // the camera look
+                    WorldCheck.OnSetTarget(cmd);
+                    Materials.OnSetTarget(cmd);
+                    return;                                 // the old lighting effects stand down
+                }
                 RtShadows.OnSetTarget(cmd);    // as lighting starts: our shadows become the game's shadow mask
                 Gi.OnSetTarget(cmd);           // first: reflections then see the GI-lit scene
                 Reflection.OnSetTarget(cmd);   // before the atmosphere: the haze also covers reflections
@@ -109,6 +120,7 @@ public sealed class Plugin : IDalamudPlugin
             WorldCheck.OnPresent();
             Materials.OnPresent();
             Tests.OnPresent();
+            Core.OnPresent();
             Scene.OnPresent();
             SunState.Update(Volumetric.Sun.CascadesLastFrame);   // after Volumetric counted this frame's cascades
             Viewer.Render();
@@ -160,6 +172,7 @@ public sealed class Plugin : IDalamudPlugin
         WorldCheck.Dispose();
         Materials.Dispose();
         Tests.Dispose();
+        Core.Dispose();
         Gi.Dispose();
         PathTracer.Dispose();
         RtShadows.Dispose();
@@ -175,8 +188,10 @@ public sealed class Plugin : IDalamudPlugin
         RenderInfo.SnapshotCamera();
         SunState.Territory = ClientState.TerritoryType;
         var physicalRelight = Configuration.Gi.Enabled && Configuration.Gi.Relight && Configuration.Gi.PhysicalSun;
-        VolumetricEffect.WantSkyEnvironment = Configuration.PathTracer.Enabled || physicalRelight;
-        VolumetricEffect.LightingHasCloudShadows = physicalRelight;
+        VolumetricEffect.WantSkyEnvironment = Configuration.Core.Enabled || Configuration.PathTracer.Enabled || physicalRelight;
+        VolumetricEffect.LightingHasCloudShadows = Configuration.Core.Enabled || physicalRelight;
+        VolumetricEffect.FixedLight = Configuration.Core.Enabled;
+        ToneMapEffect.OurPicture = Configuration.Core.Enabled && Configuration.MasterEnabled && Core.LightsThePicture;
         if (Volumetric.CalibrationChanged && DateTime.UtcNow - lastCalibrationSave > TimeSpan.FromMinutes(1))
         {
             Volumetric.CalibrationChanged = false;
@@ -187,7 +202,7 @@ public sealed class Plugin : IDalamudPlugin
         UpdatePlayerFocus();
         CharacterDump.OnFrameworkUpdate();
         SkyDump.OnFrameworkUpdate();
-        Reflection.OnFrameworkUpdate(ClientState.TerritoryType, Configuration.Reflections.Enabled || Configuration.Gi.Enabled || Configuration.RtShadows.Enabled || Configuration.PathTracer.Enabled);
+        Reflection.OnFrameworkUpdate(ClientState.TerritoryType, Configuration.Core.Enabled || Configuration.Reflections.Enabled || Configuration.Gi.Enabled || Configuration.RtShadows.Enabled || Configuration.PathTracer.Enabled);
         Scene.Capture.OnFrameworkUpdate();
         NearbyCharacters.OnFrameworkUpdate(ObjectTable);
         Tests.OnFrameworkUpdate();
@@ -219,11 +234,11 @@ public sealed class Plugin : IDalamudPlugin
             var result = Tests.SetCut(Tests.CutPoint == 0 ? 2 : 0);
             ChatGui.Print($"FFXIV Shader cut test: {(Tests.CutPoint != 0 ? "on (type it again to switch off)" : "off. " + result)}");
         }
-        else if (a.Equals("rr", System.StringComparison.OrdinalIgnoreCase))
+        else if (a.Equals("new", System.StringComparison.OrdinalIgnoreCase))
         {
-            var next = (Tests.Reconstruction.Mode + 1) % 3;
-            Tests.SetReconstruction(next);
-            ChatGui.Print("FFXIV Shader NVIDIA test: " + (next == 0 ? "off." : next == 1 ? "the picture ruined with grain (type it again to repair it)." : "repaired (type it again to switch off)."));
+            Configuration.Core.Enabled = !Configuration.Core.Enabled;
+            Configuration.Save();
+            ChatGui.Print($"FFXIV Shader: {(Configuration.Core.Enabled ? "the new renderer" : "the old effects")}.");
         }
         else if (a.Equals("toggle", System.StringComparison.OrdinalIgnoreCase) || a.Equals("on", System.StringComparison.OrdinalIgnoreCase) ||
                  a.Equals("off", System.StringComparison.OrdinalIgnoreCase))
