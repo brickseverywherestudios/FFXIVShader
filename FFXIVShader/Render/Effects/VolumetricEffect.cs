@@ -19,7 +19,7 @@ namespace FFXIVShader.Render;
 ///     cloud there is follows the game's weather (<see cref="WeatherClouds"/>).
 ///  3. Light shafts: march each view ray up to MaxDistance through the game's sun shadow map.
 ///  4. Composite into Unk68: sky, cloud shadows on the ground, clouds, aerial perspective.
-/// It does no surface lighting and no bloom: those belong to GiEffect's relight and to the tonemap stage.
+/// It does no surface lighting and no bloom: those belong to CoreRenderer and to the camera (ToneMapEffect).
 /// Also: the sun-shadow check view and the raw shadow dump (diagnostics).
 /// </summary>
 public sealed unsafe class VolumetricEffect : IDisposable
@@ -38,7 +38,7 @@ public sealed unsafe class VolumetricEffect : IDisposable
     public WeatherClouds Weather { get; } = new();
 
     private readonly FullscreenPass marchPass, compositePass, checkPass, shrinkFirstPass, shrinkPass;
-    private readonly FullscreenPass cloudPass, cloudTemporalPass, calibPass;
+    private readonly FullscreenPass cloudPass, cloudTemporalPass;
     private readonly OwnTexture cloudRaw = new(DXGI_FORMAT_R16G16B16A16_FLOAT);
     private readonly OwnTexture[] cloudHistory = { new(DXGI_FORMAT_R16G16B16A16_FLOAT), new(DXGI_FORMAT_R16G16B16A16_FLOAT) };
     private readonly OwnTexture calib = new(DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -93,7 +93,7 @@ public sealed unsafe class VolumetricEffect : IDisposable
         public Vector4 CloudMap;    // the cloud shadow map: world x, z of its centre, its size, 0
     }
 
-    private const int FlagClouds = 1, FlagSky = 2, FlagMask = 4, FlagFalling = 8, FlagRealAir = 16;
+    private const int FlagClouds = 1, FlagSky = 2, FlagFalling = 8, FlagRealAir = 16;
 
     // Shared: constants, view-space reconstruction, sun shadow lookup, haze density.
     private const string Common = @"
@@ -124,7 +124,7 @@ cbuffer Params : register(b0)
     float4 ShadowLight;  // towards the shadow-casting light (world); w = 1 when the game's shadow cascades are bound
     float4 CloudMap;     // the cloud shadow map: world x, z of its centre, its size
 };
-static const int FlagClouds = 1, FlagSky = 2, FlagMask = 4, FlagFalling = 8, FlagRealAir = 16;
+static const int FlagClouds = 1, FlagSky = 2, FlagFalling = 8, FlagRealAir = 16;
 // Copies of the game's per-cascade constants (rows 0-2: view -> atlas u, v, depth; row 6: distance range) and sun data.
 cbuffer Cascade0 : register(b1) { float4 K0[8]; };
 cbuffer Cascade1 : register(b2) { float4 K1[8]; };
@@ -231,7 +231,7 @@ static const float Bayer[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 
 
     private const string CloudCommon = @"
 // ---------------- Sky and clouds (shared by the calibration, cloud, temporal and composite passes).
-// 2x1: [0] the game's average sky colour, [1] our sky -> game units (rgb). Zero = not seen yet.
+// 2x1, constants of ours: [0] the night sky's colour, [1] the brightness of sky and sun.
 Texture2D<float4> Calib : register(t9);
 Texture3D<float4> ShapeNoise : register(t10);    // Render/Effects/CloudNoise.cs: r Perlin-Worley, gba Worley fBm
 Texture3D<float4> DetailNoise : register(t11);   // rgb Worley fBm (edge erosion)
@@ -256,7 +256,7 @@ float HG(float mu, float g)   // Henyey-Greenstein, scaled so that even scatteri
     return (1 - g2) / pow(max(1 + g2 - 2 * g * mu, 1e-4), 1.5);
 }
 
-float3 GameSkyColour() { return Calib.Load(int3(0, 0, 0)).rgb; }
+float3 NightSky() { return Calib.Load(int3(0, 0, 0)).rgb; }
 
 // The light that casts shadows: the sun as drawn (SunState.ToVisibleBody), not the game's raised shadow light.
 float3 ShadowSunW() { return normalize(ShadowLight.xyz); }
@@ -268,7 +268,7 @@ float3 VisibleSunW()
     if (VisibleSun.w > 0.5) return normalize(VisibleSun.xyz);
     return ShadowSunW();
 }
-float3 SkyToGame() { return Calib.Load(int3(1, 0, 0)).rgb; }
+float3 LightScale() { return Calib.Load(int3(1, 0, 0)).rgb; }
 
 // Sunlight left after crossing the atmosphere from an altitude (km): reddens and dims at sunset.
 float3 SunTransmittance(float3 sunDir, float altKm)
@@ -327,6 +327,15 @@ float3 SkyRadiance(float3 dir, float3 sunDir)
     float phaseR = 3.0 / (16 * 3.14159265) * (1 + mu * mu);
     float phaseM = HG(mu, 0.76) / (4 * 3.14159265);
     return SunIntensity * (sumR * BetaR * phaseR + sumM * BetaM * phaseM + fill * SkyFill * saturate((sunDir.y + 0.1) / 0.4));
+}
+
+// The sky's light from all around (what lights clouds and haze besides the sun): our sky by day, the night sky at night.
+float3 AverageSky()
+{
+    float3 sun = VisibleSunW();
+    float day = smoothstep(-0.04, 0.08, sun.y) * Daylight;
+    float3 side = normalize(float3(-sun.z, 0.8, sun.x));   // halfway up, a quarter turn from the sun: close to the average
+    return lerp(NightSky(), SkyRadiance(side, sun) * LightScale(), day);
 }
 
 // Cloud layer height fraction (0 = base, 1 = top) of a world point, on a gently curved layer around the camera.
@@ -413,7 +422,7 @@ float CloudShadowAt(float3 p, float3 sunW)
 // scattering = 1, hence the 1/(4 pi).
 float3 CloudSunColour(float3 sunW)
 {
-    return SunTransmittance(sunW, (CloudBottom + CloudThickness * 0.5) / 1000 + 0.5) * SunIntensity * SkyToGame()
+    return SunTransmittance(sunW, (CloudBottom + CloudThickness * 0.5) / 1000 + 0.5) * SunIntensity * LightScale()
          * CloudSunLight * 0.55 / (4 * 3.14159265);
 }
 
@@ -432,7 +441,7 @@ float3 SunBeams(float3 dirW, float3 sunW, float sceneDist, float jitter, out flo
     float c0, c1;
     if (CloudBottom > 0 && dirW.y > 0 && CloudSpan(dirW, c0, c1)) len = min(len, c0);
     float3 sunLight = CloudSunColour(sunW) * BeamStrength * lerp(0.3, 1, Daylight);
-    float3 ambient = GameSkyColour() * 0.35;
+    float3 ambient = AverageSky() * 0.35;
     float mu = dot(dirW, sunW);
     float phase = lerp(HG(mu, 0.5), 1, 0.3);                      // a soft glow towards the sun, visible from the side
     bool sunUpHere = sunW.y > 0.02;
@@ -467,7 +476,7 @@ float4 MarchCloudLayer(float3 dirW, float sceneDist, float jitter, int steps)
     if (!hasSpan || t1 <= t0) return float4(0, 0, 0, 1);
 
     float3 sunLight = CloudSunColour(sunW);
-    float3 ambient = GameSkyColour() * CloudAmbient;
+    float3 ambient = AverageSky() * CloudAmbient;
     float mu = dot(dirW, sunW);
     // Phase: a moderate forward lobe (silver lining) plus a back lobe, never a blinding spike.
     float phase = lerp(HG(mu, 0.6), HG(mu, -0.25), 0.5);
@@ -580,47 +589,7 @@ float4 PSMain(VsOut i) : SV_Target
     return lerp(hist, cur, CloudBlend);
 }";
 
-    // Sky calibration (2x1 target, blended over time): the game's average sky colour, and the colour scale
-    // that makes our physical sky match the game's brightness and tint (day, sunset and night). Our sky is
-    // evaluated with the visible sun, the same one the composite draws it with.
-    private const string CalibHlsl = Common + CloudCommon + @"
-Texture2D<float4> SceneIn : register(t2);
-float4 PSMain(VsOut i) : SV_Target
-{
-    int px = (int)i.pos.x;
-    float3 game = 0; float n = 0;
-    [loop] for (int y = 0; y < 4; y++)
-    [loop] for (int x = 0; x < 8; x++)
-    {
-        float2 uv = float2((x + 0.5) / 8, 0.04 + y * 0.15);
-        if (Depth.SampleLevel(PointSamp, uv, 0) > 0) continue;              // not sky
-        game += min(SceneIn.SampleLevel(PointSamp, uv, 0).rgb, 1000);
-        n += 1;
-    }
-    if (n < 1) return float4(0, 0, 0, 0);                                   // no sky visible: keep the old values
-    game /= n;
-    float a = Reset != 0 ? 1 : 0.06;
-    if (px == 0) return float4(game, a);
-
-    // Our sky at the same spots.
-    float3 sunW = VisibleSunW();
-    float3 ours = 0;
-    [loop] for (int y2 = 0; y2 < 4; y2++)
-    [loop] for (int x2 = 0; x2 < 8; x2++)
-    {
-        float2 uv = float2((x2 + 0.5) / 8, 0.04 + y2 * 0.15);
-        if (Depth.SampleLevel(PointSamp, uv, 0) > 0) continue;
-        ours += SkyRadiance(normalize(ToWorldDir(ViewRay(uv))), sunW);
-    }
-    ours /= n;
-    float lumaScale = Luma(game) / max(Luma(ours), 1e-6);
-    float3 rgbScale = game / max(ours, 1e-6);
-    return float4(clamp(lerp(lumaScale.xxx, rgbScale, 0.5), 0, 1e4), a);
-}";
-
-    // The whole sky as light, for the path tracer: a 128x64 map of every direction (longitude x latitude, +Y
-    // up), our physical sky (the game's average sky colour at night) seen through our clouds, WITHOUT the sun
-    // disk (the path tracer aims at the sun separately). Below the horizon: the horizon, darkened.
+    // The sky map and sun light for CoreRenderer.
     private const string SkyEnvHlsl = Common + CloudCommon + CloudMarch + @"
 float4 PSMain(VsOut i) : SV_Target
 {
@@ -629,7 +598,7 @@ float4 PSMain(VsOut i) : SV_Target
     float3 visW = VisibleSunW();
     float day = smoothstep(-0.04, 0.08, visW.y) * Daylight;
     float3 up = normalize(float3(dir.x, max(dir.y, 0.02), dir.z));
-    float3 sky = lerp(GameSkyColour(), SkyRadiance(up, visW) * SkyToGame(), day);
+    float3 sky = lerp(NightSky(), SkyRadiance(up, visW) * LightScale(), day);
     if ((Flags & FlagClouds) != 0 && dir.y > 0.01)
     {
         float4 c = MarchCloudLayer(dir, 1e9, 0.5, 48);
@@ -648,8 +617,8 @@ static const float MoonToSky = 3;
 float4 PSMain(VsOut i) : SV_Target
 {
     float3 visW = VisibleSunW();
-    float3 sun = visW.y > 0 ? SunTransmittance(visW, 0.3) * SunIntensity * SkyToGame() : 0;
-    float3 moon = MoonToSky * 3.14159265 * Luma(GameSkyColour()) * float3(0.8, 0.88, 1.0);
+    float3 sun = visW.y > 0 ? SunTransmittance(visW, 0.3) * SunIntensity * LightScale() : 0;
+    float3 moon = MoonToSky * 3.14159265 * Luma(NightSky()) * float3(0.8, 0.88, 1.0);
     float3 E = lerp(moon, sun, Daylight);   // clouds: per surface, from the cloud shadow map
     return float4(max(E, 0), 1);
 }";
@@ -672,91 +641,17 @@ float4 PSMain(VsOut i) : SV_Target
     /// Strength is the weather look's cloud shadow (0.15-0.45): full strength made hard, near-black patches.</summary>
     public OwnTexture? CloudShadowMap => cloudMapValid ? cloudMap : null;
     public Vector4 CloudMapParams { get; private set; }
-    /// <summary>Set by the plugin: the lighting applies cloud shadows itself, so the picture isn't darkened again.</summary>
-    public static volatile bool LightingHasCloudShadows;
+    // How bright our light is: constants of ours, never measured from the game (docs/renderer-plan.md, rule 1). One
+    // number for all colours of sky and sun, chosen so that water and effects, which the game still draws, fit in.
+    private const float SkyScale = 0.4f;
+    private static readonly Vector3 NightSky = new(0.020f, 0.032f, 0.055f);
 
-    /// <summary>Set by the plugin: the path tracer wants the sky map and sun light.</summary>
-    public static volatile bool WantSkyEnvironment;
-    /// <summary>For our own renderer (<see cref="CoreRenderer"/>): the sky, sun and moon at a fixed brightness of ours
-    /// instead of one measured from the game's sky pixels. The sky scale is one number for all colours, near what the
-    /// measurements gave by day (0.4; 0.057 at dusk), so that water and effects, which the game still draws, sit at a fitting brightness.</summary>
-    public static volatile bool FixedLight;
-    private const float FixedSkyScale = 0.4f;
-    private static readonly Vector3 FixedNightSky = new(0.020f, 0.032f, 0.055f);
-    private bool wasFixed;
     private readonly FullscreenPass skyEnvPass, sunLightPass;
     private readonly OwnTexture skyEnv = new(DXGI_FORMAT_R16G16B16A16_FLOAT), sunLight = new(DXGI_FORMAT_R16G16B16A16_FLOAT);
     private bool envValid;
     /// <summary>The sky map (128x64) and sun light (1x1) from the last frame, or null.</summary>
     public OwnTexture? SkyEnvironment => envValid ? skyEnv : null;
     public OwnTexture? SunLight => envValid ? sunLight : null;
-    // The sky calibration is measured from sky pixels on screen; with no sky in view since loading it would stay
-    // empty (black sky light, no sun for the path tracer). So it is read back now and then, remembered in the
-    // settings, and a new calibration starts from the remembered values.
-    private ID3D11Texture2D* calibStaging;
-    private bool calibReadPending;
-    private int calibReadCountdown;
-    /// <summary>The calibration holds real values: measured this session, or remembered from an earlier one.</summary>
-    public bool SkyKnown { get; private set; }
-    /// <summary>Set when a new measurement was remembered in the settings (the plugin saves them).</summary>
-    public volatile bool CalibrationChanged;
-
-    private void SeedCalibration()
-    {
-        var s = Settings;
-        if (s.LastSkyColour == Vector3.Zero || s.LastSkyToGame == Vector3.Zero) return;
-        var data = stackalloc Half[8]
-        {
-            (Half)s.LastSkyColour.X, (Half)s.LastSkyColour.Y, (Half)s.LastSkyColour.Z, (Half)1,
-            (Half)s.LastSkyToGame.X, (Half)s.LastSkyToGame.Y, (Half)s.LastSkyToGame.Z, (Half)1,
-        };
-        ctx->UpdateSubresource((ID3D11Resource*)calib.Texture, 0, null, data, 16, 16);
-        SkyKnown = true;
-    }
-
-    private void ReadCalibration()
-    {
-        if (calibReadPending && calibStaging != null)
-        {
-            D3D11_MAPPED_SUBRESOURCE m;
-            if (ctx->Map((ID3D11Resource*)calibStaging, 0, D3D11_MAP.D3D11_MAP_READ, 0x100000 /* DO_NOT_WAIT */, &m).SUCCEEDED)
-            {
-                var h = (Half*)m.pData;
-                var sky = new Vector3((float)h[0], (float)h[1], (float)h[2]);
-                var scale = new Vector3((float)h[4], (float)h[5], (float)h[6]);
-                ctx->Unmap((ID3D11Resource*)calibStaging, 0);
-                calibReadPending = false;
-                if (sky.X + sky.Y + sky.Z > 1e-6f && scale.X + scale.Y + scale.Z > 1e-6f && float.IsFinite(scale.X + sky.X))
-                {
-                    SkyKnown = true;
-                    if (Vector3.Distance(sky, Settings.LastSkyColour) > 1e-3f || Vector3.Distance(scale, Settings.LastSkyToGame) > 1e-3f)
-                    {
-                        Settings.LastSkyColour = sky;
-                        Settings.LastSkyToGame = scale;
-                        CalibrationChanged = true;
-                    }
-                }
-            }
-            return;
-        }
-        if (FixedLight || --calibReadCountdown > 0 || !calibValid) return;
-        calibReadCountdown = 60;
-        if (calibStaging == null)
-        {
-            var d = new D3D11_TEXTURE2D_DESC
-            {
-                Width = 2, Height = 1, MipLevels = 1, ArraySize = 1, Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
-                SampleDesc = new DXGI_SAMPLE_DESC(1, 0), Usage = D3D11_USAGE.D3D11_USAGE_STAGING,
-                CPUAccessFlags = (uint)D3D11_CPU_ACCESS_FLAG.D3D11_CPU_ACCESS_READ,
-            };
-            ID3D11Texture2D* t;
-            if (device->CreateTexture2D(&d, null, &t).FAILED) return;
-            calibStaging = t;
-        }
-        ctx->CopyResource((ID3D11Resource*)calibStaging, (ID3D11Resource*)calib.Texture);
-        calibReadPending = true;
-    }
-
     private void RenderSkyEnvironment(nint depthSrv, nint atlas, nint calibSrv, ReadOnlySpan<nint> cbs, Params mp)
     {
         if (!skyEnv.Ensure(device, 128, 64) || !sunLight.Ensure(device, 1, 1)) return;
@@ -834,7 +729,6 @@ float4 PSMain(VsOut i) : SV_Target
     private const string CompositeHlsl = Common + CloudCommon + @"
 Texture2D<float4> Scatter : register(t2);
 Texture2D<float4> Scene : register(t3);
-Texture2D<float> GameMask : register(t4);
 Texture2D<float4> Lowest : register(t5);        // the scene shrunk 64x
 Texture2D<float4> Clouds : register(t6);        // half resolution: rgb = cloud light, a = transmittance
 
@@ -926,16 +820,8 @@ float4 PSMain(VsOut i) : SV_Target
         // The disk is so bright that the few % of sky that distant clouds let through would show it: hide it fully.
         float disk = smoothstep(0.999955, 0.99998, mu) * SunDisk * 40 * smoothstep(0.15, 0.9, cloud.a);
         if ((Flags & FlagFalling) != 0) falling = FallingDrops(i.uv, scene);
-        float3 ours = (SkyRadiance(dirW, visW) + SunTransmittance(visW, 0.3) * SunIntensity * disk) * SkyToGame();
+        float3 ours = (SkyRadiance(dirW, visW) + SunTransmittance(visW, 0.3) * SunIntensity * disk) * LightScale();
         scene = lerp(scene, ours, saturate(SkyMix) * day);
-    }
-
-    // Cloud shadows on the ground (only where the sun reaches, when the game's sun mask is known).
-    if (!sky && (Flags & FlagClouds) != 0 && CloudShadow > 0 && CloudMap.w < 0.5)   // w = 1: the lighting did it
-    {
-        float lit = (Flags & FlagMask) != 0 ? GameMask.SampleLevel(PointSamp, i.uv, 0) : 1;
-        float shade = CloudShadowAt(InvView3.xyz + dirW * dist, sunW);
-        scene *= lerp(1, shade, CloudShadow * lit * sunUp);
     }
 
     // Clouds in front of whatever is behind them.
@@ -959,7 +845,7 @@ float4 PSMain(VsOut i) : SV_Target
         // Sunlight scattered in the air is white at noon and reddens as the sun gets low.
         float day = smoothstep(-0.04, 0.08, visW.y) * Daylight;
         float3 horizonDir = normalize(float3(dirW.x, max(dirW.y, 0.03), dirW.z));
-        float3 horizon = SkyRadiance(horizonDir, visW) * SkyToGame();
+        float3 horizon = SkyRadiance(horizonDir, visW) * LightScale();
         float3 airSky = (1 - T) * lerp(AmbientColor * AmbientIntensity * brightness * 2, horizon * AmbientIntensity, day);
         float3 airSun = (sunNear + (TNear - T) * phase * Intensity * sunDim) * sunUp * brightness * 2;
         haze = airSky + airSun;
@@ -996,7 +882,6 @@ float4 PSMain(VsOut i) : SV_Target
         shrinkPass = new FullscreenPass("Scene shrink", DownHlsl, sizeof(Params), FullscreenPass.WriteAll());
         cloudPass = new FullscreenPass("Clouds", CloudHlsl, sizeof(Params), FullscreenPass.WriteAll());
         cloudTemporalPass = new FullscreenPass("Clouds temporal", CloudTemporalHlsl, sizeof(Params), FullscreenPass.WriteAll());
-        calibPass = new FullscreenPass("Sky calibration", CalibHlsl, sizeof(Params), FullscreenPass.AlphaBlendRgb());
         skyEnvPass = new FullscreenPass("Sky map", SkyEnvHlsl, sizeof(Params), FullscreenPass.WriteAll());
         sunLightPass = new FullscreenPass("Sun light", SunLightHlsl, sizeof(Params), FullscreenPass.WriteAll());
         try { D3DUtil.GetGameDevice(out ctx, out device); }
@@ -1005,10 +890,10 @@ float4 PSMain(VsOut i) : SV_Target
             if (!p.Ready) Status = "Init failed: " + p.Error;
     }
 
-    private FullscreenPass[] AllPasses => new[] { marchPass, compositePass, checkPass, shrinkFirstPass, shrinkPass, cloudPass, cloudTemporalPass, calibPass, skyEnvPass, sunLightPass };
+    private FullscreenPass[] AllPasses => new[] { marchPass, compositePass, checkPass, shrinkFirstPass, shrinkPass, cloudPass, cloudTemporalPass, skyEnvPass, sunLightPass };
 
     private bool Ready => marchPass.Ready && compositePass.Ready && checkPass.Ready && shrinkFirstPass.Ready && shrinkPass.Ready &&
-                          cloudPass.Ready && cloudTemporalPass.Ready && calibPass.Ready && device != null;
+                          cloudPass.Ready && cloudTemporalPass.Ready && device != null;
 
     /// <summary>The cloud look in use: the weather's, or the manual sliders.</summary>
     private WeatherClouds.Look CloudLook()
@@ -1031,7 +916,7 @@ float4 PSMain(VsOut i) : SV_Target
 
         if (target == (nint)RenderInfo.TextureAt(rtm, LightDiffuseOffset))
         {
-            if (!lightingSeen && (ShowShadowCheck || s.Enabled)) CopyGameMask(rtm);
+            if (!lightingSeen && ShowShadowCheck) CopyGameMask(rtm);
             if (!lightingSeen && Dump.Requested) QueueDump(rtm);
             lightingSeen = true;
         }
@@ -1174,7 +1059,7 @@ float4 PSMain(VsOut i) : SV_Target
         var cloudsSrv = (nint)sceneCopy.Srv; // placeholder when clouds are off (not read)
         if (!RunSkyAndClouds(w, h, depthSrv, atlas, cbs, ref mp, ref cloudsSrv)) return;
         var calibSrv = calibValid ? (nint)calib.Srv : (nint)sceneCopy.Srv;
-        if (WantSkyEnvironment && calibValid) RenderSkyEnvironment(depthSrv, atlas, calibSrv, cbs, mp);
+        if (calibValid) RenderSkyEnvironment(depthSrv, atlas, calibSrv, cbs, mp);
 
         // 3. Light shafts (their glow faces the visible sun: needs the calibration).
         Span<nint> marchIn = stackalloc nint[] { depthSrv, atlas, depthSrv, depthSrv, depthSrv, depthSrv, depthSrv, depthSrv, depthSrv, calibSrv };
@@ -1189,12 +1074,9 @@ float4 PSMain(VsOut i) : SV_Target
         }
 
         // 4. Composite into the HDR scene.
-        if (maskCopied) mp.Flags |= FlagMask;
-        if (LightingHasCloudShadows && cloudMapValid) mp.CloudMap.W = 1;
-        var maskSrv = maskCopied ? (nint)maskCopy.Srv : (nint)sceneCopy.Srv;
         Span<nint> compIn = stackalloc nint[]
         {
-            depthSrv, atlas, (nint)scatter.Srv, (nint)sceneCopy.Srv, maskSrv,
+            depthSrv, atlas, (nint)scatter.Srv, (nint)sceneCopy.Srv, depthSrv,
             (nint)shrunk[ShrinkLevels - 1].Srv, cloudsSrv, depthSrv, depthSrv, calibSrv, // t7, t8 unused shapeSrv != 0 ? shapeSrv : (nint)sceneCopy.Srv, detailSrv != 0 ? detailSrv : (nint)sceneCopy.Srv,
         };
         if (!compositePass.Draw(scene, compIn, &mp, cbs)) { Status = "Composite pass: " + compositePass.Error; return; }
@@ -1212,28 +1094,15 @@ float4 PSMain(VsOut i) : SV_Target
         // Where there are no clouds at all (the moon, special battle skies), skip the work.
         var clouds = s.CloudsEnabled && mp.CloudCoverage > 0.001f && noise.TryGet(device, out shapeSrv, out detailSrv);
 
-        // Calibration (2x1), blended into last frame's values; reset when (re)created.
-        var created = calib.Width != 2 || calib.Height != 1;
-        var fresh = created || !calibValid;
-        if (!calib.Ensure(device, 2, 1)) { Status = "Could not create the sky calibration texture."; return false; }
-        if (created) SeedCalibration();
-        var cp = mp;
-        cp.Reset = fresh ? 1 : 0;
-        Span<nint> calibIn = stackalloc nint[] { depthSrv, atlas, (nint)sceneCopy.Srv };
-        if (FixedLight)
+        // Our light's scale, as a 2x1 texture the sky shaders read: [0] the night sky's colour, [1] the scale.
+        if (calib.Width != 2 || calib.Height != 1)
         {
+            if (!calib.Ensure(device, 2, 1)) { Status = "Could not create the light scale texture."; return false; }
             var data = stackalloc Half[8]
             {
-                (Half)FixedNightSky.X, (Half)FixedNightSky.Y, (Half)FixedNightSky.Z, (Half)1,
-                (Half)FixedSkyScale, (Half)FixedSkyScale, (Half)FixedSkyScale, (Half)1,
+                (Half)NightSky.X, (Half)NightSky.Y, (Half)NightSky.Z, (Half)1, (Half)SkyScale, (Half)SkyScale, (Half)SkyScale, (Half)1,
             };
             ctx->UpdateSubresource((ID3D11Resource*)calib.Texture, 0, null, data, 16, 16);
-            wasFixed = true;
-        }
-        else
-        {
-            if (wasFixed) { cp.Reset = 1; wasFixed = false; SeedCalibration(); }
-            if (!calibPass.Draw(calib, calibIn, &cp, cbs)) { Status = "Sky calibration: " + calibPass.Error; return false; }
         }
         calibValid = true;
         if (s.SkyEnabled) mp.Flags |= FlagSky;
@@ -1337,7 +1206,6 @@ float4 PSMain(VsOut i) : SV_Target
         lightingSeen = transparentSeen = done = checkDrawn = false;
         maskCopied = false;
         Dump.ReadbackIfPending(ctx);
-        if (Ready && Settings.Enabled) ReadCalibration();
         Sun.OnPresent();
         if (!Ready) return;
         if (!Settings.Enabled) Status = "Off.";
@@ -1350,7 +1218,6 @@ float4 PSMain(VsOut i) : SV_Target
         cloudRaw.Dispose();
         foreach (var c in cloudHistory) c.Dispose();
         calib.Dispose();
-        D3DUtil.Release(ref calibStaging);
         skyEnv.Dispose();
         cloudMap.Dispose();
         cloudMapPass.Dispose();

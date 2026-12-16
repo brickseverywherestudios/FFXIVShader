@@ -74,6 +74,27 @@ public sealed unsafe class RtScene : IDisposable
         public void Dispose() { Distance?.Dispose(); Normals?.Dispose(); NormalsDetail?.Dispose(); Albedo?.Dispose(); Material?.Dispose(); }
     }
 
+    // ---- What the reflections effect used to look after: a fresh copy of the world per zone, and the lamps.
+    /// <summary>The game's lamps near the camera. Not used yet: milestone 4 of docs/renderer-plan.md.</summary>
+    public LightCapture Lights { get; } = new();
+    private uint lastTerritory;
+    private DateTime recaptureAt = DateTime.MaxValue;
+
+    /// <summary>Game thread: copy the world again a few seconds after every zone change.</summary>
+    public void OnFrameworkUpdate(uint territory, bool wanted)
+    {
+        Lights.OnFrameworkUpdate(wanted);
+        if (!wanted) return;
+        if (territory != lastTerritory)
+        {
+            lastTerritory = territory;
+            recaptureAt = DateTime.Now.AddSeconds(4);   // let the zone finish loading
+        }
+        if (DateTime.Now < recaptureAt) return;
+        recaptureAt = DateTime.MaxValue;
+        Capture.Requested = true;
+    }
+
     private FrameInputs? inputs;
     private bool inputsThisFrame;
     private int inputsGeneration;

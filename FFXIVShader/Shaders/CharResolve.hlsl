@@ -1,6 +1,6 @@
 // Character colour learning, resolve step (cs_6_5, entry "main"), once per frame before tracing.
-// Reflect/GI sample the game's albedo (gBuffers[2]) wherever a camera ray hits our posed character
-// where the game drew it, adding colour sums per character mesh (RtShading.hlsli: LearnCharacterColour).
+// Core.hlsl samples the game's albedo (gBuffers[2]) wherever a camera ray hits our posed character
+// where the game drew it, adding colour sums per character mesh (Core.hlsl).
 // Here each mesh's sums become a running average: the colour used when a ray hits that mesh off-screen.
 // Layout per mesh (32 bytes): uint3 sums (0..255 per sample) + uint count | float3 colour + valid flag.
 

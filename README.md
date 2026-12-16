@@ -1,12 +1,15 @@
 # FFXIV Shader
 
-A Dalamud plugin that replaces parts of FFXIV's own rendering while the frame is being drawn: ray-traced sun
-shadows, bounce light and reflections (DX12, next to the game's DX11), a physical sky with volumetric clouds that
-follow the game's weather, and a cinematic camera. Everything runs before the game's UI, so menus stay untouched.
-Built for screenshots; needs a graphics card with ray tracing. Experimental.
+A Dalamud plugin that renders FFXIV's world with its own path tracer (DX12, next to the game's DX11): sun, sky, bounced
+light, shadows and reflections are all traced, cleaned up by NVIDIA Ray Reconstruction, and put in place of the game's
+picture before water, effects and menus are drawn. With a physical sky, clouds that follow the game's weather, and a
+film-style camera. Experimental; outdoors only for now.
+
+Needs an NVIDIA RTX card and four NVIDIA files that are **not** in this repository (see
+[renderer-plan.md](docs/renderer-plan.md), "Ray Reconstruction"). Leave the game's real-time reflections switched on.
 
 - [How it works](docs/architecture.md)
-- [What's next: the path tracer](docs/path-tracing-plan.md)
+- [The plan](docs/renderer-plan.md)
 - [What we learned about the game's renderer](docs/findings.md)
 
 ## Install from the plugin repository link (no build needed)
@@ -33,7 +36,7 @@ one (for example `0.0.2`) and run it. It builds the plugin, creates a GitHub Rel
 
 ## Using it
 
-- `/fxshader` toggles the debug window.
+- `/fxshader` opens the window. `/fxshader toggle` switches between our picture and the game's own.
 - `/fxshader capture` (or the button in the window) records one frame. The file is written to
   `%APPDATA%\XIVLauncher\pluginConfigs\FFXIVShader\captures\`.
 

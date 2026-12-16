@@ -11,7 +11,7 @@ public class Configuration : IPluginConfiguration
     /// <summary>Master switch: off = the game's own picture, untouched (for comparing). "/fxshader toggle".</summary>
     public bool MasterEnabled { get; set; } = true;
 
-    /// <summary>Our own renderer (docs/renderer-plan.md). "/fxshader new".</summary>
+    /// <summary>Our own renderer (docs/renderer-plan.md).</summary>
     public CoreSettings Core { get; set; } = new();
 
     /// <summary>Open the debug window automatically when the plugin loads.</summary>
@@ -22,16 +22,12 @@ public class Configuration : IPluginConfiguration
     public ToneSettings Tone { get; set; } = ToneSettings.Presets[0].Settings.Clone();
 
     public VolumetricSettings Volumetric { get; set; } = new();
-    public ReflectionSettings Reflections { get; set; } = new();
-    public GiSettings Gi { get; set; } = new();
-    public RtShadowSettings RtShadows { get; set; } = new();
-    public PathTracerSettings PathTracer { get; set; } = new();
-    /// <summary>Accumulate for a clean, maximum-quality image while the camera is still.</summary>
+    /// <summary>More light paths and finer clouds while the camera is still.</summary>
     public bool PhotoMode { get; set; } = false;
     /// <summary>Use the camera copied at the start of the game update (fixes flicker while turning).</summary>
     public bool CameraSnapshot { get; set; } = true;
 
-    /// <summary>Put your own character (posed live) into the ray-traced scene: reflections and GI.</summary>
+    /// <summary>Put your own character (posed live) into our 3D copy of the world.</summary>
     public bool RtCharacter { get; set; } = true;
 
     public void Save() => Plugin.PluginInterface.SavePluginConfig(this);

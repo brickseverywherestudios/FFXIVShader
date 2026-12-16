@@ -46,10 +46,6 @@ public class VolumetricSettings
     /// <summary>0 = the game's sky, 1 = ours.</summary>
     public float SkyMix = 0.85f;
     public float SunDisk = 1.0f;
-    /// <summary>Last measured sky calibration (the game's average sky colour; our sky -> the game's units), so a
-    /// restart with no sky in view doesn't start from nothing. Kept up to date automatically.</summary>
-    public Vector3 LastSkyColour;
-    public Vector3 LastSkyToGame;
 
     // --- Volumetric clouds ---
     public bool CloudsEnabled = true;

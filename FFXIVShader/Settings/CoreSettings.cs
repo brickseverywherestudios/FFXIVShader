@@ -6,9 +6,7 @@ namespace FFXIVShader;
 [Serializable]
 public class CoreSettings
 {
-    /// <summary>Our renderer replaces the game's light on everything solid (and the old effects stand down).</summary>
-    public bool Enabled = false;
-    /// <summary>Quality: light paths per pixel per frame.</summary>
+    /// <summary>Quality: light paths per pixel per frame (photo mode: four times as many).</summary>
     public int Paths = 2;
     /// <summary>How many surfaces a light path may visit.</summary>
     public int Bounces = 4;

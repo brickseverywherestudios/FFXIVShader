@@ -126,15 +126,14 @@ float4 PSMain(VsOut i) : SV_Target
         return result;
     }
 
-    /// <summary>"core on 1", "core view 5", "core lightsoff 1", "core paths 4". Logs how the state before did.</summary>
+    /// <summary>"core master 1" (the main switch), "core view 5", "core lightsoff 1", "core paths 4". Logs how the state before did.</summary>
     private void SetCore(string what, int n)
     {
         var s = core.Settings;
         if (testFrames > 0)
-            Plugin.Log.Information($"Core {(s.Enabled ? "on" : "off")}, view {s.View}, paths {s.Paths}, lights {(s.LightsOff ? "OFF" : "on")}: " +
+            Plugin.Log.Information($"Core: view {s.View}, paths {s.Paths}, lights {(s.LightsOff ? "OFF" : "on")}: " +
                                    $"{testClock.Elapsed.TotalMilliseconds / testFrames:0.00} ms per frame. {core.Status} {core.Numbers}");
-        if (what == "on") s.Enabled = n != 0;
-        else if (what == "master") Master?.Invoke(n != 0);
+        if (what == "master") Master?.Invoke(n != 0);
         else if (what == "view") s.View = n;
         else if (what == "lightsoff") s.LightsOff = n != 0;
         else if (what == "paths") s.Paths = n;

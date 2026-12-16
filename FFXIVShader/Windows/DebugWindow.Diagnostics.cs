@@ -12,14 +12,12 @@ public sealed partial class DebugWindow
 {
     private static readonly Vector4 Heading = new(1f, 0.85f, 0.5f, 1f);
 
-    /// <summary>Our own renderer: above the tabs, because it replaces most of what is in them.</summary>
+    /// <summary>Our renderer: above the tabs.</summary>
     private void DrawCore()
     {
         var cfg = plugin.Configuration;
+        if (!cfg.MasterEnabled) return;
         var s = cfg.Core;
-        if (ImGui.Checkbox("New renderer (being built; also /fxshader new)", ref s.Enabled)) cfg.Save();
-        if (!s.Enabled) return;
-        ImGui.SameLine();
         ImGui.TextDisabled(plugin.Core.Status);
         ImGui.SetNextItemWidth(200);
         ImGui.SliderInt("Quality (light paths per pixel)##core", ref s.Paths, 1, 8);
@@ -57,6 +55,13 @@ public sealed partial class DebugWindow
         ImGui.SetNextItemWidth(200);
         if (ImGui.SliderFloat("Tolerance (% of distance)", ref tol, 0.5f, 10f, "%.1f")) plugin.WorldCheck.Tolerance = tol / 100f;
         DrawCharacterToggle("diag");
+        var snap = RenderInfo.UseCameraSnapshot;
+        if (ImGui.Checkbox("Camera timing fix (use the game-update camera, not the live one)", ref snap))
+        {
+            RenderInfo.UseCameraSnapshot = snap;
+            plugin.Configuration.CameraSnapshot = snap;
+            plugin.Configuration.Save();
+        }
 
         ImGui.Separator();
         ImGui.TextColored(Heading, "Material view");

@@ -19,19 +19,15 @@
 ## Architecture
 See [architecture.md](architecture.md): the frame in order, every part, what it replaces, and known gaps.
 
-## State (2026-12-15, evening; restructure and weather clouds not yet committed)
-- **Done and seen in game:** files sorted into `Render/Core`, `Scene`, `Effects`, `Diagnostics`; old effects removed;
-  clouds follow the weather (Clear, Fair, Clouds, Fog, Rain, Showers and Snow checked by eye around midday); sun direction
-  fixed, which switched on our sky, sunlit clouds and god rays by day for the first time; rain wetness works;
-  noon horizon colour fixed; plugin reloads without crashing (nine in a row).
-- **Built, not seen in game:** Thunderstorms, dust storms, the manual cloud sliders, god rays judged on their own.
-- **Phase 0 of the path-tracing plan: done and checked in game** (same evening, also not committed): G-buffer
-  decoded, material view, one sun source (18:00 held for 2.5 minutes without falling back), shared DX12 inputs,
-  character test by material type, the relight uses the bumpy normals.
-- **Phase 1: done and checked in game** (not committed): path-traced lighting while the camera is still, at noon
-  and 17:00 on the pier. Debug views in its section; the pixel probe shows the numbers.
-- **Phase 2 part 1 (one sun): built, owner testing** (not committed). See path-tracing-plan.md, Phase 2.
-- **Known gaps:** listed at the end of architecture.md.
+## State (2026-12-15, night)
+- Our own renderer replaces the game's light on everything solid, outdoors (`CoreRenderer`). The first lighting system
+  was deleted the same evening; last commit with it: `97dac77`.
+- The owner likes it: "already better than everything we had beforehand". Judged in rain and clear sky by day. Sunset,
+  night and motion are still to be judged.
+- Plan, rules, measurements and what comes next: [renderer-plan.md](renderer-plan.md). Known gaps: end of
+  [architecture.md](architecture.md).
+- To drive the plugin without the mouse (the owner is often playing), write orders into `captures/run.txt`
+  (architecture.md, `RendererTests`).
 
 ## Lessons
 1. **Never tune blind.** Use computer use: request access to "FINAL FANTASY XIV Online" **and**
@@ -59,5 +55,5 @@ See [architecture.md](architecture.md): the frame in order, every part, what it 
    type: keys go to the game (hotbar).
 
 ## Next steps
-[path-tracing-plan.md](path-tracing-plan.md): Phase 2 part 2 (lamps and glow), after the owner's test of part 1. The
-owner tests in game from a checklist after each build (memory: owner-tests-in-game).
+[renderer-plan.md](renderer-plan.md): milestone 3, the owner's character. The owner tests in game from a checklist after
+each build.

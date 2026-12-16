@@ -320,11 +320,26 @@ void main(uint2 id : SV_DispatchThreadID)
     if (character)
     {
         RayDesc r;
-        r.Origin = InvView3.xyz; r.Direction = viewDir; r.TMin = max(dist - 0.3, 0.01); r.TMax = dist;
+        r.Origin = InvView3.xyz; r.Direction = viewDir; r.TMin = max(dist - 0.3, 0.01); r.TMax = dist + 0.1;
         RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
         q.TraceRayInline(World, RAY_FLAG_NONE, MaskCharacter, r);
         q.Proceed();
-        if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) start = InvView3.xyz + viewDir * q.CommittedRayT();
+        if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+        {
+            if (q.CommittedRayT() < dist) start = InvView3.xyz + viewDir * q.CommittedRayT();
+            // Learn each piece's average colour, for rays that hit it where the screen doesn't show it (CharResolve.hlsl;
+            // real textures come with milestone 3).
+            uint piece = q.CommittedGeometryIndex();
+            if ((id.x % 4) == 0 && (id.y % 4) == 0 && piece < 256)
+            {
+                uint3 v = (uint3)(saturate(a) * 255 + 0.5);
+                uint at = piece * 32, was;
+                CharColours.InterlockedAdd(at, v.r, was);
+                CharColours.InterlockedAdd(at + 4, v.g, was);
+                CharColours.InterlockedAdd(at + 8, v.b, was);
+                CharColours.InterlockedAdd(at + 12, 1, was);
+            }
+        }
     }
     float3 origin = start - viewDir * (dist * 0.004) + ng * (0.03 + dist * 0.001 + (character ? 0.04 : 0));
     float cloud = CloudShade(pos);

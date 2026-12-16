@@ -93,14 +93,15 @@ rewritten. A new repo would not remove any problem that deleting this block does
 
 ## Milestone 2 so far (2026-12-15): first version running, owner testing
 
-`Render/Core/CoreRenderer.cs` + `Shaders/Core.hlsl`, switch "New renderer" above the tabs or `/fxshader new`. While it is
-on, the old lighting effects do not run; `VolumetricEffect` (sky, clouds, haze) and `ToneMapEffect` (camera) still do.
+`Render/Core/CoreRenderer.cs` + `Shaders/Core.hlsl`, with `VolumetricEffect` (sky, clouds, haze) and `ToneMapEffect`
+(camera). The main switch turns it on and off. **The old lighting system is deleted** (owner's go, same evening): 25 files,
+about 4,900 lines, and its settings. Last commit with it: `97dac77`.
 - **Black test passed:** lights off, the brightest solid pixel read back from the graphics card is exactly 0.
 - Seen in Limsa: rain at 10:00-11:20, clear sky at 13:00-14:00. **Not judged yet:** sunset, night, and the picture in
   motion (screenshots right after a camera turn came out blank).
 - Frame time at 1920x1080 (whole game, rainy Limsa): 16.2 ms with 1 light path per pixel, 19 with 2 (default), 27 with 4.
-- **Our own light scale:** `VolumetricEffect.FixedLight` uses constants (sky 0.4, night sky colour) in place of the
-  measurement. 0.4 is near what the measurements gave by day; the 0.057 in the saved settings was from dusk.
+- **Our own light scale:** `VolumetricEffect` uses constants (`SkyScale` 0.4, `NightSky`); the measurement of the game's sky
+  is gone. 0.4 is near what the measurements gave by day; the 0.057 in the saved settings was from dusk.
 - **Overcast light:** our drawn clouds scatter light once and come out far too dark, so shade was black in the rain. A
   third of the sunlight the clouds take now arrives as even, neutral sky light (`CloudsTake` in Core.hlsl).
 - **Hair-edge layer:** all its alpha channels hold transparency, not a material type. On the owner's hair it is mostly 0
@@ -117,7 +118,10 @@ on, the old lighting effects do not run; `VolumetricEffect` (sky, clouds, haze) 
 - **Surfaces seen from behind** (cloth lining) were black: the game stores the direction of their front, now flipped.
 - Known gaps: no lamps (milestone 4), so nights are only moonlight and glow; other players cast no shadows (5); rain
   does not make the ground wet (6); hair edges in front of the sky are still the game's; outdoors only.
-- Still to do here: judge it side by side in all light, then delete the old lighting block.
+- Found while deleting: clouds and haze took their sky light from that measurement, so with constants they were lit by the
+  night colour at noon (now `AverageSky()`); and the character's colours for off-screen rays were learned in the old code
+  (now in Core.hlsl).
+- Still to do here: judge sunset, night and motion.
 
 ## Milestones
 

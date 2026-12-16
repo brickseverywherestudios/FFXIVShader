@@ -23,7 +23,7 @@ namespace FFXIVShader.Render;
 /// effects and menus are not (<see cref="SceneCut"/>), it path traces all light on the solid surfaces
 /// (Shaders/Core.hlsl), has NVIDIA Ray Reconstruction clean the result, and puts it in place of the game's picture.
 /// The game gives: what is on screen, its materials, its motion. Never its light.
-/// Sky, clouds and haze still come from <see cref="VolumetricEffect"/>, at a fixed scale (<see cref="VolumetricEffect.FixedLight"/>).
+/// Sky, clouds and haze come from <see cref="VolumetricEffect"/>.
 /// </summary>
 [SupportedOSPlatform("windows10.0.19043")]
 public sealed unsafe class CoreRenderer : IDisposable
@@ -185,7 +185,7 @@ float4 PSMain(VsOut i) : SV_Target
         finally { ctx->Release(); dev->Release(); }
 
         // 2. DX12: trace, then clean.
-        var v = PathTracerEffect.ViewOf(cam);
+        var v = ViewOf(cam);
         if (!Matrix4x4.Invert(v, out var inv)) return;
         var s = Settings;
         var p = new Params
@@ -195,7 +195,7 @@ float4 PSMain(VsOut i) : SV_Target
             InvView2 = new Vector4(inv.M31, inv.M32, inv.M33, 0), InvView3 = new Vector4(inv.M41, inv.M42, inv.M43, 1),
             ViewX = new Vector4(v.M11, v.M21, v.M31, v.M41), ViewY = new Vector4(v.M12, v.M22, v.M32, v.M42), ViewZ = new Vector4(v.M13, v.M23, v.M33, v.M43),
             SunDir = SunState.ToVisibleBody, SunCosAngle = MathF.Cos(0.5f * MathF.PI / 180),
-            Frame = frame, Bounces = (uint)Math.Clamp(s.Bounces, 1, 8), Paths = (uint)Math.Clamp(s.Paths, 1, 16), Flags = s.LightsOff ? 1u : 0,
+            Frame = frame, Bounces = (uint)Math.Clamp(s.Bounces, 1, 8), Paths = (uint)Math.Clamp(PhotoMode.Active ? s.Paths * 4 : s.Paths, 1, 16), Flags = s.LightsOff ? 1u : 0,
             Near = cam->NearPlane, MaxDistance = 2000, EmissiveStrength = 1, View = (uint)Math.Clamp(s.View, 0, 5),
             CloudMap = sky.CloudShadowMap != null ? sky.CloudMapParams with { W = sky.CloudMapParams.W > 0 ? 1 : 0 } : Vector4.Zero,
         };
@@ -262,6 +262,14 @@ float4 PSMain(VsOut i) : SV_Target
         if (!composePass.Draw(scene, composeIn, &none)) { Fail("result: " + composePass.Error); return; }
         shownThisFrame = true;
         Status = $"Running: {p.Paths} light paths per pixel.";
+    }
+
+    /// <summary>World to view, with the unused 4th column cleared (the game leaves zeros there).</summary>
+    private static Matrix4x4 ViewOf(FFXIVClientStructs.FFXIV.Client.Graphics.Render.Camera* cam)
+    {
+        var v = (Matrix4x4)cam->ViewMatrix;
+        v.M14 = 0; v.M24 = 0; v.M34 = 0; v.M44 = 1;
+        return v;
     }
 
     private static void CopyTo(ID3D11DeviceContext* ctx, Dx12Bridge.SharedTexture to, void* from) =>
@@ -407,7 +415,6 @@ float4 PSMain(VsOut i) : SV_Target
         LightsThePicture = shownThisFrame;
         shownThisFrame = false;
         Cut.OnPresent();
-        if (!Settings.Enabled && !broken) Status = "Off.";
     }
 
     /// <summary>Before the DX12 bridge goes.</summary>
