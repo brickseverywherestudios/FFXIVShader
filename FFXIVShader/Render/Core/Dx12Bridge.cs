@@ -52,6 +52,8 @@ public sealed unsafe class Dx12Bridge : IDisposable
 
     /// <summary>Frame slot of the current Begin() (0..2). Its previous GPU work is finished, so per-slot upload buffers are safe to overwrite.</summary>
     public int CurrentSlot => slot;
+    /// <summary>The graphics card's clock for timestamps (0 = none).</summary>
+    public ulong TicksPerSecond { get { ulong f; return queue != null && queue->GetTimestampFrequency(&f).SUCCEEDED ? f : 0; } }
     public const int SlotCount = FrameSlots;
     private readonly AutoResetEvent fenceEvent = new(false);
 

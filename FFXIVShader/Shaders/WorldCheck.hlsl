@@ -8,7 +8,7 @@
 //   cyan tint = a water surface in our copy (water is see-through for every other ray)
 
 #define RS "RootConstants(num32BitConstants=24, b0), SRV(t0), DescriptorTable(SRV(t1), UAV(u0)), " \
-           "SRV(t5), SRV(t6), SRV(t7), SRV(t8), SRV(t9), SRV(t10), SRV(t13), SRV(t14), SRV(t15)"
+           "SRV(t5), SRV(t6), SRV(t7), SRV(t8), SRV(t9), SRV(t10), SRV(t13), SRV(t14), SRV(t15), SRV(t24), SRV(t25), SRV(t33), SRV(t34), SRV(t35), SRV(t36), SRV(t37)"
 
 #include "RtCommon.hlsli"
 

@@ -21,10 +21,10 @@ namespace FFXIVShader.Render;
 /// DX12 data for a captured world: acceleration structures plus everything a ray hit needs to shade.
 ///
 /// Shared GPU buffers ("pools"), uploaded once into fast GPU memory:
-///   Positions (float3) / Uvs (float4: uv + octahedral smooth normal) / Indices (uint): every model's data concatenated;
+///   Positions (float3) / Uvs (2 x float4: uv + octahedral smooth normal; second uv + share of the second layer) / Indices (uint): every model's data concatenated;
 ///   Geoms: one entry per mesh = (first index in Indices, first vertex, material);
-///   Materials: (texture offset in TexturePool, width, height, cut-out threshold);
-///   TexturePool: every diffuse texture's small BGRA8 mip, back to back (sampled by hand in shaders).
+///   Materials: where their pictures are in TexturePool, two layers (MaterialGpu);
+///   TexturePool: every small BGRA8 picture, back to back (sampled by hand in shaders).
 /// One BLAS per unique model with one geometry per mesh (cut-out meshes are non-opaque, so rays stop
 /// to test their texture's alpha); one TLAS whose instances carry, in InstanceContributionToHitGroupIndex,
 /// where their model's meshes start in Geoms. Shader-side layout: Shaders/RtCommon.hlsli.
@@ -55,6 +55,10 @@ public sealed unsafe class WorldAccel : IDisposable
         public uint TexOffset, Width, Height; public float AlphaThreshold;
         public Vector3 Diffuse; public uint Flags; // bit 0: water surface
         public Vector3 Emissive; public float Pad1;
+        public uint Surface, SurfaceSize, Colour2, Colour2Size;        // sizes: width | height << 16, 0 = none
+        public uint Surface2, Surface2Size; public Vector2 Bumpiness;
+        public Vector3 Diffuse2; public float Pad2;
+        public Vector4 ColourScale, SurfaceScale;
     }
 
     public WorldAccel(Dx12Bridge bridge) => this.bridge = bridge;
@@ -85,7 +89,7 @@ public sealed unsafe class WorldAccel : IDisposable
             foreach (var part in g.Parts)
                 geoms.Add(new GeomGpu { IndexOffset = (uint)indices.Count + part.IndexStart, VertexOffset = (uint)(positions.Count / 3), Material = part.Material });
             positions.AddRange(g.Positions);
-            uvs.AddRange(g.Uvs.Length == g.Positions.Length / 3 * 4 ? g.Uvs : NoUvs(g.Positions.Length / 3));
+            uvs.AddRange(g.Uvs.Length == g.Positions.Length / 3 * 8 ? g.Uvs : NoUvs(g.Positions.Length / 3));
             indices.AddRange(g.Indices);
         }
 
@@ -100,6 +104,7 @@ public sealed unsafe class WorldAccel : IDisposable
         var texPool = new byte[Math.Max(16, texWords * 4)];
         for (var i = 0; i < world.Textures.Count; i++)
             Buffer.BlockCopy(world.Textures[i].Bgra, 0, texPool, (int)(texOffsets[i] * 4), world.Textures[i].Bgra.Length);
+        uint Size(int texture) => texture < 0 ? 0 : (uint)world.Textures[texture].Width | (uint)world.Textures[texture].Height << 16;
         var materials = new MaterialGpu[Math.Max(1, world.Materials.Count)];
         for (var i = 0; i < world.Materials.Count; i++)
         {
@@ -113,6 +118,10 @@ public sealed unsafe class WorldAccel : IDisposable
                 Diffuse = m.DiffuseColor,
                 Flags = m.IsWater ? 1u : 0u,
                 Emissive = m.EmissiveColor,
+                Surface = m.Surface >= 0 ? texOffsets[m.Surface] : 0, SurfaceSize = Size(m.Surface),
+                Colour2 = m.Texture2 >= 0 ? texOffsets[m.Texture2] : 0, Colour2Size = Size(m.Texture2),
+                Surface2 = m.Surface2 >= 0 ? texOffsets[m.Surface2] : 0, Surface2Size = Size(m.Surface2),
+                Bumpiness = m.Bumpiness, Diffuse2 = m.DiffuseColor2, ColourScale = m.ColourScale, SurfaceScale = m.SurfaceScale,
             };
         }
 
@@ -315,8 +324,8 @@ public sealed unsafe class WorldAccel : IDisposable
     /// <summary>Per-vertex data for a model without it: uv 0 and the "no normal" marker.</summary>
     private static float[] NoUvs(int vertices)
     {
-        var a = new float[vertices * 4];
-        for (var v = 0; v < vertices; v++) { a[v * 4 + 2] = 2; a[v * 4 + 3] = 2; }
+        var a = new float[vertices * 8];
+        for (var v = 0; v < vertices; v++) { a[v * 8 + 2] = 2; a[v * 8 + 3] = 2; }
         return a;
     }
 }

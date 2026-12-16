@@ -346,6 +346,84 @@ From `frame-20261214-233248.txt` (the "reads" line under a pass = what that pass
 In game it holds the soft edges of hair and the tail fur (and leaf cards). To relight it: write our shadows into
 `UnkC0` before #52, relight `SemitransparentLightDiffuse` before #57 (the switch to `Unk68`).
 
+Measured 2026-12-16:
+- `semitransparentGBuffers[0]` and `[2]` are blended over grey 127 with alpha 1: solidity = (alpha - 1) / 254, value =
+  (stored - 127 * (1 - solidity)) / solidity. `[1]` is NOT blended (r = type, g = roughness).
+- Pass #67 does not paste this layer: it draws the hair model again with hair.shpk's 1-output shaders (Marschner, like
+  ours), reading the two light textures. Emptying the layer, the light textures, `Unk80` or `UnkE8` does not stop it.
+  Recognise the pass by t0 = `SemitransparentLightDiffuse` when it ends.
+
+## Character colours (2026-12-16)
+
+From the 5-output shaders, checked in game against `gBuffers[2]`. Everything linear; textures are squared, not sRGB.
+- Sampler numbers in `Render.Material.Textures[].Id` are running numbers; `ShaderPackage.Samplers/Textures` maps them to
+  the CRC of the name (g_SamplerNormal 0C5EC1F1, Mask 8A4E82B6, Diffuse 115306BE, Index 565F8FD8).
+- skin.shpk: diffuse^2 * lerp(1, SkinColor, normal.b).
+- hair.shpk: lerp(MainColor, MeshColor, normal.b) * mask.a^2; normal.a = how solid.
+- character / characterlegacy: pair = int((index.r * 255 + 8) / 17), colour = lerp(row 2*pair, row 2*pair+1, 1 - index.g)
+  of the colour table, column 0; then * diffuse^2, or without a diffuse texture * mask.b^2.
+- The live, dyed table: `CharacterBase.ColorTableTextures[slot * 10 + material]`, 8 x 32 RGBA16F.
+- Body colours: `Human.CustomizeParameterCBuffer`.
+
+## Hair models (2026-12-16)
+
+- A hairstyle is one mesh of separate ribbons (c0801h0118: 110 pieces, 1,216 triangles, 1024x512 texture). Miqo'te ears are
+  in it, weighted to `j_mimi_l/r`. Triangles face outwards (96% by area).
+- The painted strands are in the MASK texture's alpha; which way they run differs per lock. `normal.a` = how solid.
+- hair.shpk reads solidity and highlights with the SECOND uv set (position `zw`); it differs from the first on some
+  vertices (up to 0.35). We use the first everywhere so far.
+
+## How the game draws hair (2026-12-16)
+
+- One `DrawIndexed` per hair mesh and pass (c0801h0118: 3,648 indices from 0): surface data (`gBuffers[0]`), see-through
+  layer (`semitransparentGBuffers[0]`), final pass into `Unk68`, and the near shadow maps (`Unk130`).
+- The DirectX runtime keeps two versions of DrawIndexed and swaps them in the context's function table while drawing: a hook on
+  one misses most draws. Hook every address that shows up in slot 12.
+- Constant buffers are shared and refilled before each draw, so a bound buffer doesn't say whose it is. The blocks passed
+  to `ImmediateContext.SetPixelShader` do: they include the wearer's `CustomizeParameterCBuffer->UnsafeSourcePointer`.
+
+## Which moment is being drawn (2026-12-16)
+
+- The render thread is one or two game updates behind, not a fixed number: "the latest snapshot" is now and then a frame
+  off (hair jumping ahead of the head while running, black patches on chest and face).
+- `SetPixelShader`'s third argument is a list of pairs (address, size in 16-byte rows), as many as
+  `PixelShader.ConstantBufferCount`. The pair with 59 rows is CameraParameter: its view matrix names the moment
+  (`RenderInfo.MatchDrawnCamera`).
+- **Past the list's end there is garbage that can look like a pair. Following it crashed the game twice** (01:13 and 01:14).
+  Rule: in a hook, never go past a count the game gives, and copy from addresses we found ourselves with
+  ReadProcessMemory, which fails instead of crashing.
+
+## Scenery surfaces (2026-12-16)
+
+From `bg.shpk`'s G-buffer shaders; checked with "core view 8" / "view 9" (our copy seen from the camera, with numbers).
+- Two layers (colour, normal, "specular" map each). Second layer's share = the vertex colour's alpha, for our purposes (some
+  variants sharpen it with `g_AlphaMultiParam` and the normal maps' alpha). Second layer uses uv.zw.
+- uv x `g_NormalUVScale` for bumps; that x `g_ColorUVScale` for colour, x `g_SpecularUVScale` for shine (we ignore the last).
+- Surface colour as stored in the G-buffer (square root) = texture x `g_DiffuseColor` (`g_MultiDiffuseColor`), lerped. So the
+  colour is the SQUARE of that product, not texture^2.2 x tint.
+- Specular map: g = roughness, b = tint of the shine (both straight into gBuffers[1]). Normal map: r right, g UP the picture.
+- Names are CRC32 with start value 0 and no final inversion.
+- Limsa: colour 3.5% off the game's (before: 5%), roughness 6%, direction 11.5 degrees with bumps (12.4 without; the rest is
+  fine grain our 128 px pictures don't have).
+
+## Lamps (2026-12-16) - replaces what older sections say about lamp brightness
+
+From `pointlighting` / `spotlighting` / `planelighting` / `linelighting` and one recorded frame ("lamps" in run.txt ->
+`captures/lamps.txt`); drawn lamps and lamp objects agree to the centimetre.
+- light = saturate(curve(d^2 / range^2) / d^n) x colour x N.L, n = the lamp's FalloffType: Linear 1, Quadratic 2, Cubic 3 (a
+  shader version each, for every lamp shape; most lamps are Cubic). Never brighter than at 1 m. No pi: the result times the surface colour is
+  the brightness. `m_Attenuation` = (inner cosine, outer cosine, 1 / range^2, 1).
+- colour = `Render.Light.ColorIntensity` rgb x intensity, nothing else; far away the game fades lamps out to save time.
+- curve: a 256x1 texture, the same for every falloff type: 1 until 0.5 (70% of the range), then smoothly to 0.
+- Spot: shines along the object's local +Z; inner half angle = SpotLightAngle / 2, outer = inner + AngularFalloff / 2.
+- Window (FlatLight): light leaves a pane straight along the object's +Z, edges soft over 0.354 m. The one recorded (scale
+  0.9) reached 0.75 m from its middle: we take half the scale + 0.3 m, which one sample can't prove. Skew is ignored.
+- Tube (shape 5, `linelighting`): along the object's X, as long as its X scale, position = its middle. Light comes from the
+  nearest point. Limsa's hall is lit by two of 20 m.
+- A tail's root hangs on a hip bone: "all vertices on tail bones" is false for it. Go by the material name.
+- The game's sun is 1.96 in the same numbers; ours is 2.42 (light / pi), hence `LampScale` 1.2.
+- LightParam positions are seen from the camera (view space).
+
 ## Twilight (2026-12-15)
 
 At 18:00 (Weatherman, which steps in whole hours) the game draws no sun cascades at all, for as long as the time is

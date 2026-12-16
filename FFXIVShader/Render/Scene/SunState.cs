@@ -32,6 +32,13 @@ public static unsafe class SunState
     /// </summary>
     public static bool Outdoors { get; private set; }
 
+    /// <summary>
+    /// Certainly a room: in this zone for a while and never a sun shadow, at an hour when outdoor zones have them.
+    /// </summary>
+    public static bool Indoors { get; private set; }
+    private static uint countedFor = uint.MaxValue;
+    private static int framesWithout;
+
     /// <summary>Set on the game thread: the zone we are in.</summary>
     public static volatile uint Territory;
 
@@ -43,6 +50,7 @@ public static unsafe class SunState
         var env = EnvManager.Instance();
         Vector3 light = default, sun = default;
         Valid = env != null && ReadUnit((byte*)env + 0x4F0, out light) & ReadUnit((byte*)env + 0x690, out sun);
+        Count(cascadesThisFrame, env != null ? env->DayTimeSeconds / 3600f : 12);
         if (!Valid) { Outdoors = false; return; }
         ToLight = -light;
         ToSun = sun;
@@ -52,6 +60,13 @@ public static unsafe class SunState
         var territory = Territory;
         if (cascadesThisFrame > 0) cascadeTerritory = territory;
         Outdoors = cascadesThisFrame > 0 || territory == cascadeTerritory;
+    }
+
+    private static void Count(int cascades, float hour)
+    {
+        if (Territory != countedFor || cascades > 0) { countedFor = Territory; framesWithout = 0; }
+        else if (hour is < 17.4f or > 19.1f) framesWithout++;                   // around 18:00 there are none outdoors either
+        Indoors = framesWithout > 150;
     }
 
     private static bool ReadUnit(byte* p, out Vector3 v)

@@ -35,6 +35,7 @@ public sealed class Plugin : IDalamudPlugin
     public WorldCheckView WorldCheck { get; }
     public MaterialView Materials { get; }
     public RendererTests Tests { get; }
+    public HairDraws Hair { get; }
     /// <summary>Our renderer: all light on everything solid (docs/renderer-plan.md).</summary>
     public CoreRenderer Core { get; }
     public CharacterDump CharacterDump { get; }
@@ -60,9 +61,12 @@ public sealed class Plugin : IDalamudPlugin
         SkyDump = new SkyDump(Path.Combine(PluginInterface.GetPluginConfigDirectory(), "captures"));
         WorldCheck = new WorldCheckView(Scene);
         Materials = new MaterialView();
-        Core = new CoreRenderer(Configuration.Core, Scene, Volumetric, Path.Combine(PluginInterface.GetPluginConfigDirectory(), "nvidia"),
+        Hair = new HairDraws();
+        Core = new CoreRenderer(Configuration.Core, Scene, Volumetric, Hair, Path.Combine(PluginInterface.GetPluginConfigDirectory(), "nvidia"),
                                 Path.Combine(PluginInterface.GetPluginConfigDirectory(), "captures"));
         Tests = new RendererTests(Path.Combine(PluginInterface.GetPluginConfigDirectory(), "captures"), Core) { Master = on => Configuration.MasterEnabled = on };
+        Hair.Lamps = new LampDump(Path.Combine(PluginInterface.GetPluginConfigDirectory(), "captures"));
+        Tests.DumpLamps = Hair.Lamps.Ask;
         PhotoMode.Enabled = Configuration.PhotoMode;
         RenderInfo.UseCameraSnapshot = Configuration.CameraSnapshot;
         unsafe
@@ -73,8 +77,10 @@ public sealed class Plugin : IDalamudPlugin
                 if (Tests.Active) return;                   // a test shows the game alone
                 if (!Configuration.MasterEnabled) return;   // master switch off: the game's own picture
                 CharacterDump.OnSetTarget(cmd);
+                Hair.OnSetTarget((nint)(cmd->RenderTargetCount > 0 ? cmd->RenderTargets[0].Value : null));
                 Core.OnSetTarget(cmd);                      // our renderer: replaces the solid picture before the water
                 Volumetric.OnSetTarget(cmd);                // sky, clouds, haze over it
+                Core.HairOverSky(cmd);                      // our hair in front of that sky
                 ToneMap.OnSetTarget(cmd);                   // the camera
                 WorldCheck.OnSetTarget(cmd);                // diagnostics, last: over the finished scene
                 Materials.OnSetTarget(cmd);
@@ -83,6 +89,9 @@ public sealed class Plugin : IDalamudPlugin
         Recorder.BeforePresent = () =>
         {
             CharacterDump.OnPresent();
+            Scene.Characters.WatchHairParts(Hair.Seen);
+            Hair.OnPresent();
+            Hair.Lamps?.OnPresent();
             PhotoMode.OnPresent();
             Volumetric.OnPresent();
             ToneMap.OnPresent();
@@ -90,6 +99,8 @@ public sealed class Plugin : IDalamudPlugin
             Materials.OnPresent();
             Tests.OnPresent();
             Core.OnPresent();
+            Hair.Draws = Scene.Characters.HairDraws;
+            Hair.Hide = Configuration.MasterEnabled && Core.LightsThePicture && Core.Settings.StrandHair && Scene.Characters.StrandsReady;
             Scene.OnPresent();
             SunState.Update(Volumetric.Sun.CascadesLastFrame);   // after Volumetric counted this frame's cascades
             Viewer.Render();
@@ -134,6 +145,7 @@ public sealed class Plugin : IDalamudPlugin
         Recorder.BeforePresent = null;
         Recorder.BeforeSetTarget = null;
         Recorder.Dispose();
+        Hair.Dispose();
         Viewer.Dispose();
         ToneMap.Dispose();
         // Everything that uses the shared DX12 bridge goes before Scene, which owns it.
@@ -148,6 +160,9 @@ public sealed class Plugin : IDalamudPlugin
     private void OnFrameworkUpdate(IFramework framework)
     {
         RenderInfo.SnapshotCamera();
+        Scene.Characters.SnapshotPose();
+        Scene.Crowd.Wanted = Configuration.MasterEnabled;
+        Scene.Crowd.Update();
         SunState.Territory = ClientState.TerritoryType;
         ToneMapEffect.OurPicture = Configuration.MasterEnabled && Core.LightsThePicture;
         Volumetric.Weather.OnFrameworkUpdate(ClientState.TerritoryType, (float)framework.UpdateDelta.TotalSeconds);

@@ -40,6 +40,9 @@ public sealed unsafe class FullscreenPass : IDisposable
 
     private ID3D11Texture2D* rtvTexture; // compared only, not AddRef'd
     private ID3D11RenderTargetView* rtv;
+    private ID3D11Texture2D* dsvTexture; // compared only, not AddRef'd
+    private ID3D11DepthStencilView* dsv;
+    private ID3D11DepthStencilState* writeDepth;
 
     /// <param name="pixelShaderHlsl">Shader source without the vertex shader; it is appended.</param>
     /// <param name="constantsSize">Size of the constants struct in bytes (multiple of 16).</param>
@@ -220,6 +223,41 @@ public sealed unsafe class FullscreenPass : IDisposable
         return DrawCore(target.Rtv, target.Width, target.Height, srvs, inputs.Length, constantsData, extraConstants);
     }
 
+    /// <summary>Write the depth of one of the game's D24S8 textures; the shader returns SV_Depth (discard = keep).</summary>
+    public bool DrawDepth(GameTexture* target, ReadOnlySpan<nint> inputs, void* constantsData)
+    {
+        if (!Ready) return false;
+        if (target == null || target->D3D11Texture2D == null) { Error = "depth target missing"; return false; }
+        var srvs = stackalloc ID3D11ShaderResourceView*[16];
+        for (var i = 0; i < inputs.Length; i++)
+        {
+            if (inputs[i] == 0) { Error = $"input t{i} missing"; return false; }
+            srvs[i] = (ID3D11ShaderResourceView*)inputs[i];
+        }
+        var tex = (ID3D11Texture2D*)target->D3D11Texture2D;
+        if (dsv == null || dsvTexture != tex)
+        {
+            D3DUtil.Release(ref dsv);
+            var vd = new D3D11_DEPTH_STENCIL_VIEW_DESC { Format = DXGI_FORMAT.DXGI_FORMAT_D24_UNORM_S8_UINT, ViewDimension = D3D11_DSV_DIMENSION.D3D11_DSV_DIMENSION_TEXTURE2D };
+            ID3D11DepthStencilView* v;
+            var hr = device->CreateDepthStencilView((ID3D11Resource*)tex, &vd, &v);
+            if (hr.FAILED) { Error = $"could not create depth view (0x{hr.Value:X8})"; return false; }
+            dsv = v;
+            dsvTexture = tex;
+        }
+        if (writeDepth == null)
+        {
+            var dd = new D3D11_DEPTH_STENCIL_DESC
+            {
+                DepthEnable = true, DepthWriteMask = D3D11_DEPTH_WRITE_MASK.D3D11_DEPTH_WRITE_MASK_ALL, DepthFunc = D3D11_COMPARISON_FUNC.D3D11_COMPARISON_ALWAYS,
+            };
+            ID3D11DepthStencilState* st;
+            if (device->CreateDepthStencilState(&dd, &st).FAILED) { Error = "could not create depth state"; return false; }
+            writeDepth = st;
+        }
+        return DrawCore(null, target->ActualWidth, target->ActualHeight, srvs, inputs.Length, constantsData, default);
+    }
+
     private bool DrawCore(ID3D11RenderTargetView* targetView, uint width, uint height,
                           ID3D11ShaderResourceView** srvs, int inputCount, void* constantsData,
                           ReadOnlySpan<nint> extraConstants)
@@ -248,9 +286,10 @@ public sealed unsafe class FullscreenPass : IDisposable
 
             // Output first, with no depth buffer, so any game texture is free to be read below.
             var target0 = targetView;
-            ctx->OMSetRenderTargets(1, &target0, null);
+            if (targetView != null) ctx->OMSetRenderTargets(1, &target0, null);
+            else ctx->OMSetRenderTargets(0, null, dsv);
             ctx->OMSetBlendState(blend, null, 0xFFFFFFFF);
-            ctx->OMSetDepthStencilState(null, 0);
+            ctx->OMSetDepthStencilState(targetView != null ? null : writeDepth, 0);
             ctx->RSSetState(rasterizer);
             var vp = new D3D11_VIEWPORT { Width = width, Height = height, MaxDepth = 1 };
             ctx->RSSetViewports(1, &vp);
@@ -291,6 +330,8 @@ public sealed unsafe class FullscreenPass : IDisposable
     {
         Ready = false;
         D3DUtil.Release(ref rtv);
+        D3DUtil.Release(ref dsv);
+        D3DUtil.Release(ref writeDepth);
         D3DUtil.Release(ref constants);
         D3DUtil.Release(ref blend);
         D3DUtil.Release(ref rasterizer);

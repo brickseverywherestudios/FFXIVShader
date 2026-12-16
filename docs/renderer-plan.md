@@ -145,14 +145,54 @@ under the surface, hair with stretched highlights along the strands, eyes with p
 help from the game's ambient. Plus soft lights the owner can place by hand: the trailer close-ups get much of their look
 from placed key and rim lights, which no amount of natural light reproduces.
 
+*State, 2026-12-16:*
+- **Lamps: done, seen outdoors by day and night.** `LightCapture` collects every lamp twice a second and sorts them into a
+  grid of 4 m cells around the camera (the 24 strongest per cell); colours are read again every frame (flicker). Core.hlsl
+  picks one lamp per light path by its strength at that spot (`PickLamp`), with one shadow ray, also at every bounce, on
+  skin and hair. No measurable cost in a camp (39 lamps, light 8 ms). The first 35 cm around a lamp cast no shadow (its
+  housing). Not ReSTIR yet: to judge in a city at night. Fading follows each lamp's falloff type since the overexposed hall
+  in Limsa (owner: "Good now"); the night camp was not looked at again after that.
+- **Halls inside a city (Limsa): done, seen by day.** They belong to the outdoor zone, so sky and sun stay on; tubes and
+  windows as the game's. 1 light path is the default (owner: no visible difference from 8).
+- **Zones of their own (inn, house, dungeon): fine, says the owner.** No sky and no sun (`SunState.Indoors`). What is left of
+  this milestone (studio lights, glowing weapons at night) has low priority.
+- **Effects at night:** spells and glowing weapons burn out: the game draws them at its own brightness and our night exposure
+  lifts them.
+- Studio lights: not started.
+
 **5. The world.** Bumps and roughness for scenery in reflections and bounces; other players, NPCs, mounts; then grass.
+
+*State, 2026-12-16:*
+- **Other characters: done, seen in a Limsa crowd** (`CrowdScene`, `CrowdPose.hlsl`). The nearest 64 bodies within 45 m: players,
+  NPCs, monsters, mounts, minions, and everyone's weapons (the player's too). Posed for the moment being drawn, like the
+  player. 35 of them cost 0.2 ms; 5-6 mm off the drawn ones on average, 7-9% of their pixels too far off to use (not looked
+  into). Small textures (128 px), no strands.
+- **Scenery surfaces: done.** Both layers, real tint, roughness and bumps for what rays meet; bumps and highlights only on
+  what a reflection shows (bounced light doesn't need them). Not yet seen: people and bumps in a real mirror-like surface.
+- Grass: not started. Scenery that moves (banners, doors, ships, leaves in the wind) still stands still in the copy.
 
 **6. Our own water, lit fog, rain.** Replace the game's water completely (owner's wish, 2026-12-15): moving waves,
 traced reflections, the bottom seen bent through the surface, colour deepening with depth, light patterns on the sea
-floor. Until then the game's water stays on top of our picture, which works.
+floor. "Stunning" is the bar (owner, 2026-12-16). Until then the game's water stays on top of our picture, which works.
 
-**7. Real hair strands (experiment).** Grow strands from the game's flat hair strips. RTX 50 cards trace strands in
-hardware. May not work well enough; nothing else depends on it.
+**7. Real hair strands.** Came early and works for the player: see "Strand hair" below. Left: hats and other characters'
+hair edges unseen in game, H7 (other players).
+
+Owner's wishes of 2026-12-16 (details are first thoughts, nothing researched or built):
+
+**8. One wind for everything.** A single wind (direction, strength, gusts travelling over the land) that follows the
+weather and is read by everything that moves: hair, clouds, water waves, rain, then foliage, banners and flags. Today hair
+and clouds each have their own. Hair must feel it according to its strength. Foliage and flags are the hard part: the game
+moves them itself on the graphics card, and our 3D copy of them stands still. Find out how the game moves them first.
+The wind itself is small and comes before 6, because waves need it; foliage and flags come with or after 5.
+
+**9. Better clouds.** Real cloud shapes instead of one kind of noise: towering, flat and broken ones; several layers at
+their own heights moving at their own speeds; thin cirrus high up. Same clouds in the sky, in reflections and in shadows.
+
+**10. Weather you can see coming (much later).** FFXIV's weather follows from the time alone, so the next one is known
+ahead. A rain or storm front stands on the horizon and moves in with the wind, arriving when the game changes the weather;
+dark base, curtains of rain below it, then wind, rain and wet ground; afterwards it clears from one side. Needs 8, 9 and the
+rain of 6, and clouds that differ from place to place. Not possible where Weatherman or a story scene sets the weather.
 
 ## How close can it get?
 
@@ -174,3 +214,73 @@ hardware. May not work well enough; nothing else depends on it.
 | NVIDIA licence | Allows shipping the library inside an application under conditions. It forbids use that would put the SDK under an open-source licence, so check before any public release |
 | A game patch moves memory we read | Sanity checks; fall back to the game's own picture |
 | Crowds: copying many characters costs time | Nearest ones in full detail, the rest simplified |
+
+**Milestone 3, state on 2026-12-16 (not committed):**
+- Night: the camera makes up only half the brightness difference, so night stays dark and lamp glows don't burn out.
+- Skin: light spreads under the surface (`SkinEntry`) and comes through thin parts (`ThroughSkin`; thickness is measured
+  straight through the body, towards the sun it drew red rims). Ears glow orange against the sun.
+- Eyes: the game stores no smooth normal for them (we read garbage before); wet layer on top.
+- Hair: strand direction = the hair texture's U axis (`CharCorners`, view 6), `HairShine`, real gaps from its texture.
+- Real colours in the 3D copy (`CharacterTextures`, view 7): skin, hair, gear with live dyes. Eyes and face overlays keep
+  their learned average colour. No bumps or roughness there yet (only matters in mirrors).
+- Character rays start on the matching surface of our copy (hair on hair, skin on skin), 1 cm out. 3 mm was tried: dark
+  blotches where our copy's skin lies just under cloth.
+- Hair edges: see findings.md, "The see-through layer". The game's second drawing of them is undone (`UndoGameHair`).
+- To do: hair edges in front of the sky are still the game's. Judge eyes close up, sunset, night, motion.
+
+## Strand hair (owner's wish; reviewed and re-planned 2026-12-16)
+
+**Goal:** the game's hair is gone completely; long hair is real strands that behave like hair; ears and tail have fuzz
+that moves when you walk. Grown automatically for every hairstyle, no hand grooming.
+
+### What the review found
+- **Direction was wrong.** The code assumed hair runs along the texture's U axis. Locks are painted curved and diagonal,
+  so strands crossed the hair (dark stripes), and step 3's shine was off too. Now read from the painting (`HairPicture`,
+  structure tensor of the mask's alpha). Checked outside the game first.
+- **Ears are part of the hair model** (bones `j_mimi_*`; the tail `n_sippo_*`). They got long hair; now short fuzz.
+- **The game's hair was still there** and decided which pixels are hair (solved in H2, with its pale outlines).
+- **Highlights come in blocks.** Strands bend only where the ribbon's few triangles bend, so whole patches light up at
+  once. They need smooth curves and a smoothly turning direction.
+- **Too dark.** Light stopped by a strand is lost; in real hair it bounces on from strand to strand.
+- Cost now: 4.2 ms close up (13.7 -> 17.9 ms), 54,000 strands, 648,000 segments.
+
+### Steps (each ends with the owner's look)
+- **H1 Growing: done.** Direction from the painting, clumps, fuzz on ears and tail.
+- **H2 Take the game's hair out: done** (`HairDraws`). The player's hair and tail draws are skipped, only while our picture
+  and strands are up; nothing in the game's memory changes. Other players keep theirs, also with the same hairstyle.
+  Chosen over the empty hair picture: that would have meant changing the game's materials.
+- **H3 Draw hair everywhere it is: first version done** (came with H2, needed without the game's hair). Rays look for hair in
+  every pixel around head and tail; between strands a dull underlayer (our copy of the ribbons); hair over the sky is
+  mixed by coverage (`HairOverSky`); depth for water, effects, haze and focus; movement from last frame's strands.
+  To judge: walking and running, effects in front of the hair, water behind it.
+- **H4 Light like hair: done**, seen standing still in daylight fog: smooth highlights, depth, no blocks. Strands are smoothed into curves and their direction turns
+  gradually; every strand leans slightly its own way. Light is dimmed and warmed by each strand it passes
+  (`ThroughHair`), also on its way to the face and clothes. Cost: 4 ms in a swamp (26.6 with, 22.8 without), after two savings: the strands' tree is
+  adjusted instead of rebuilt (fresh every 120 frames), and rays that miss a ball around the hair skip the search. Underlayer sheets no longer block light for strands.
+- **H5 Movement: second version in the game, the owner judges.** The first one simulated all 54,000 strands one by one: they
+  drifted apart into a cloud of frizz and rippled while running ("horrible"). Now 800 guide hairs are simulated
+  (`StrandSim.hlsl`), one per group of strands that lie together from root to tip (`StrandGrowth.Group`), and every strand
+  follows its nearest three (`StrandPose.hlsl`). Hair on the skull lies still. The hair feels 60% of the head's movement and
+  55% of its turns. Time between poses is the game's, not ours (the difference jolted the hair every frame).
+  Judge changes in `tools/hairlab` first (`dotnet run -- sim`): stand, run, turn round, stop, jump, uneven frames, as pictures
+  and numbers. Free ends while running 2-3 cm off their place on average, turning 6-7, back at rest within a second.
+  Strands run on from sheet to sheet (`NextSheet`), one hair from scalp to tip. The sheets are underlayer only where hair
+  doesn't move (skull, ears, tail). To do: hair against clothes (a hood pokes through, as it does in the game).
+- **Clothes: done, seen in game.** Guide hairs look outwards from neck, chest and shoulders with short rays (`OnClothes`); upper
+  body clothes within 8 cm push the hairstyle out to 1.2 cm above them. A vest's hood that pokes through the game's own hair
+  is now fully covered. 0.1 ms.
+- **Hats: built, not tested.** The parts of the hair the game really draws are watched (`WatchHairParts`); when a hat hides
+  some, the hair regrows without them. Strands less than a centimetre above something worn on the head stay hidden.
+- **Game-drawn hair edges (other players, NPCs, leaves): built, not seen close up.** Once our picture is in the scene, the
+  game's draws lit by `SemitransparentLightDiffuse` are skipped (`HairDraws.SkipLayer`); we draw that layer ourselves, also in
+  front of the sky. Leaves in it are lit as scenery now, not as hair.
+- **H6 Speed: done** (2026-12-16, night storm in the Black Shroud camp, 1920x1080, 2 paths): 32.8 -> 18.8 ms per frame. Hair
+  9-12 -> 1.7 ms. One ribbon per strand turned its own way (was two crossed); half the strands twice as wide beyond 0.9 m, a
+  quarter beyond 2.5 m, an eighth beyond 6 m (strands are in random order; photo mode shows all); one light path for hair;
+  fewer strands counted for light from around. Scenery: surfaces rougher than 0.45-0.65 take their shine from the light
+  already gathered instead of tracing a second path (characters keep theirs).
+  `GpuTimes` shows every step: character 0.3, hair movement 0.3, hair tree 0.2, scene tree 0.2, light 8.8, clean-up 3.1 ms.
+  The RTX 50 hair shapes are not needed for now: movement and tree together are 0.5 ms.
+- **H7 Other players,** nearest ones only.
+
+`tools/hairlab` draws ribbons and strands of a hair model outside the game (needs only the game's files).

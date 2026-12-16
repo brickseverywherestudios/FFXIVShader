@@ -30,6 +30,12 @@ public sealed class CharacterModel
     public string[] Bones = Array.Empty<string>();
     public string[] Materials = Array.Empty<string>();
     public List<Mesh> Meshes = new();
+    /// <summary>Every draw the game can make of this model, all detail levels: part or whole mesh (start, index count).</summary>
+    public List<(uint Start, uint Count, int Material)> Draws = new();
+    /// <summary>Where each of <see cref="Meshes"/> (the nearest detail level) lies in the index buffer.</summary>
+    public List<(uint Start, uint Count)> Near = new();
+    /// <summary>Per mesh of <see cref="Meshes"/>: its parts, as ranges of that mesh's own indices, and the attributes (bits) that must all be on.</summary>
+    public List<List<(uint Start, uint Count, uint Attributes)>> Parts = new();
 
     private const int FileHeaderSize = 0x44;
     private const int ElementsPerDeclaration = 17;
@@ -98,6 +104,28 @@ public sealed class CharacterModel
         p += meshCount * 36;
         p += attributeCount * 4;
         p += terrainShadowMeshCount * 20;
+        for (var mi = 0; mi < meshCount; mi++)
+        {
+            var o = meshBase + mi * 36;
+            m.Draws.Add((U32(o + 16), U32(o + 4), U16(o + 8)));
+            // ... or any run of neighbouring parts: the game draws what isn't hidden (by a hat) in as few pieces as it can.
+            int partsFrom = U16(o + 10), partsTo = Math.Min(partsFrom + U16(o + 12), submeshCount);
+            for (var si = partsFrom; si < partsTo; si++)
+            {
+                uint sum = 0;
+                for (var sj = si; sj < partsTo; sj++)
+                {
+                    sum += U32(p + sj * 16 + 4);
+                    m.Draws.Add((U32(p + si * 16), sum, U16(o + 8)));
+                }
+            }
+            if (mi < lod0MeshIndex || mi >= lod0MeshIndex + lod0MeshCount) continue;
+            m.Near.Add((U32(o + 16), U32(o + 4)));
+            var parts = new List<(uint, uint, uint)>();
+            for (var si = partsFrom; si < partsTo; si++) parts.Add((U32(p + si * 16) - U32(o + 16), U32(p + si * 16 + 4), U32(p + si * 16 + 8)));
+            if (parts.Count == 0) parts.Add((0, U32(o + 4), 0));
+            m.Parts.Add(parts);
+        }
         p += submeshCount * 16;
         p += terrainShadowSubmeshCount * 12;
 

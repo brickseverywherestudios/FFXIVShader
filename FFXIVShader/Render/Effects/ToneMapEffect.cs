@@ -175,7 +175,11 @@ float4 PSMain(VsOut i) : SV_Target
         float3 c = float3(Src.SampleLevel(LinearSamp, i.uv - dir, 0).r, src.g, Src.SampleLevel(LinearSamp, i.uv + dir, 0).b);
         c = max(c, 0);
         c = lerp(c, max(BloomTex.SampleLevel(LinearSamp, i.uv, 0).rgb, 0) / 6, Bloom);
-        float exposure = AutoExposure > 0.5 ? 0.18 / exp2(ExposureTex.Load(int3(0, 0, 0)).r) : 1;
+        float metered = ExposureTex.Load(int3(0, 0, 0)).r;                 // log2 of the scene's average brightness
+        // Our picture: the eye adapts, but not all the way, or night would look like day. From a sunny street (about
+        // 2^-1) down, only half the difference is made up: our moonlit night ends up about 2 stops darker.
+        if (Pad > 0.5) metered = -1 + (metered + 1) * 0.5;
+        float exposure = AutoExposure > 0.5 ? 0.18 / exp2(metered) : 1;
         c *= clamp(exposure, 1e-4, 1e4) * ExposureScale * WhiteBalance;
         c = SatVibrance(c);
         c = 0.18 * pow(max(c, 0) / 0.18, Contrast);
@@ -369,7 +373,7 @@ float4 PSMain(VsOut i) : SV_Target
             Frame = frame++,
             ReplaceCurve = cine ? (ownCurve ? 2 : 3) : replace ? 1 : 0,
             AutoExposure = s.AutoExposure || ours ? 1 : 0,
-            Bloom = Math.Clamp(s.Bloom, 0, 1), Grain = Math.Clamp(s.Grain, 0, 0.2f), Aberration = Math.Clamp(s.Aberration, 0, 5),
+            Bloom = Math.Clamp(s.Bloom, 0, 1), Grain = Math.Clamp(s.Grain, 0, 0.2f), Aberration = Math.Clamp(s.Aberration, 0, 5), Pad = ours ? 1 : 0,
         };
         Span<nint> inputs = stackalloc nint[] { input, exposureSrv, bloomSrv };
         if (pass.Draw(toned, cine ? inputs : inputs[..1], &p))

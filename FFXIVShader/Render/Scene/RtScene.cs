@@ -44,6 +44,9 @@ public sealed unsafe class RtScene : IDisposable
     /// <summary>Put the local player's character into the ray-traced scene.</summary>
     public volatile bool IncludeCharacter = true;
     public CharacterScene Characters { get; } = new();
+    /// <summary>Everyone else.</summary>
+    public CrowdScene Crowd { get; } = new();
+    private readonly D3D12_RAYTRACING_INSTANCE_DESC[] crowd = new D3D12_RAYTRACING_INSTANCE_DESC[CrowdScene.MaxBodies];
     public string CharacterStatus => IncludeCharacter ? Characters.Status : "Off.";
     private bool preparedThisFrame;
     /// <summary>True when this frame's scene TLAS includes the character (valid after PrepareFrame).</summary>
@@ -76,14 +79,14 @@ public sealed unsafe class RtScene : IDisposable
 
     // ---- What the reflections effect used to look after: a fresh copy of the world per zone, and the lamps.
     /// <summary>The game's lamps near the camera. Not used yet: milestone 4 of docs/renderer-plan.md.</summary>
-    public LightCapture Lights { get; } = new();
+    public LightCapture Lamps { get; } = new();
     private uint lastTerritory;
     private DateTime recaptureAt = DateTime.MaxValue;
 
     /// <summary>Game thread: copy the world again a few seconds after every zone change.</summary>
     public void OnFrameworkUpdate(uint territory, bool wanted)
     {
-        Lights.OnFrameworkUpdate(wanted);
+        Lamps.OnFrameworkUpdate(wanted);
         if (!wanted) return;
         if (territory != lastTerritory)
         {
@@ -226,17 +229,24 @@ float4 PSMain(VsOut i) : SV_Target
         var all = new D3D12_RESOURCE_BARRIER { Type = D3D12_RESOURCE_BARRIER_TYPE.D3D12_RESOURCE_BARRIER_TYPE_UAV };
         list->ResourceBarrier(1, &all);
 
-        if (!Characters.Record(list, out var character)) return sceneTlas;
+        var hasPlayer = Characters.Record(list, out var character);
+        var others = Crowd.Record(list, crowd);
+        if (!hasPlayer && others == 0) return sceneTlas;
 
         // TLAS = every world instance + the character, rebuilt every frame (cheap next to tracing).
-        var count = world.Instances.Length + 1;
-        if (frameWorld != world || frameInstanceCount != count) CreateFrameTlas(world, count);
-        var dst = (D3D12_RAYTRACING_INSTANCE_DESC*)(frameInstancesMapped + (long)Characters.Slot * count * sizeof(D3D12_RAYTRACING_INSTANCE_DESC));
+        var worldCount = world.Instances.Length;
+        var room = worldCount + 2 + CrowdScene.MaxBodies;
+        if (frameWorld != world || frameInstanceCount != room) CreateFrameTlas(world, room);
+        var slotAt = (long)bridge!.CurrentSlot * room * sizeof(D3D12_RAYTRACING_INSTANCE_DESC);
+        var dst = (D3D12_RAYTRACING_INSTANCE_DESC*)(frameInstancesMapped + slotAt);
         fixed (D3D12_RAYTRACING_INSTANCE_DESC* src = world.Instances)
-            Buffer.MemoryCopy(src, dst, (long)count * sizeof(D3D12_RAYTRACING_INSTANCE_DESC), (long)(count - 1) * sizeof(D3D12_RAYTRACING_INSTANCE_DESC));
-        dst[count - 1] = character;
+            Buffer.MemoryCopy(src, dst, (long)room * sizeof(D3D12_RAYTRACING_INSTANCE_DESC), (long)worldCount * sizeof(D3D12_RAYTRACING_INSTANCE_DESC));
+        var count = worldCount;
+        if (hasPlayer) dst[count++] = character;
+        if (hasPlayer && Characters.StrandsInScene) dst[count++] = Characters.StrandInstance;
+        for (var i = 0; i < others; i++) dst[count++] = crowd[i];
         var inputs = FrameTlasInputs(count);
-        inputs.InstanceDescs = frameInstances->GetGPUVirtualAddress() + (ulong)((long)Characters.Slot * count * sizeof(D3D12_RAYTRACING_INSTANCE_DESC));
+        inputs.InstanceDescs = frameInstances->GetGPUVirtualAddress() + (ulong)slotAt;
         var build = new D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC
         {
             DestAccelerationStructureData = frameTlas->GetGPUVirtualAddress(),
@@ -245,8 +255,9 @@ float4 PSMain(VsOut i) : SV_Target
         };
         list->BuildRaytracingAccelerationStructure(&build, 0, null);
         list->ResourceBarrier(1, &all);
+        GpuTimes.Mark(list, "scene tree");
         sceneTlas = frameTlas->GetGPUVirtualAddress();
-        CharacterInScene = true;
+        CharacterInScene = hasPlayer;
         return sceneTlas;
     }
 
@@ -307,6 +318,7 @@ float4 PSMain(VsOut i) : SV_Target
             if (!bridge.Ready) { broken = true; Status = "DX12 bridge failed: " + bridge.Error; return false; }
             CreatePipeline();
             Characters.Init(bridge);
+            Crowd.Init(bridge);
             Status = "Ready.";
             return true;
         }
@@ -402,6 +414,8 @@ float4 PSMain(VsOut i) : SV_Target
         inputs?.Dispose();
         distancePass.Dispose();
         Characters.Dispose();
+        Crowd.Dispose();
+        Lamps.Dispose();
         world?.Dispose();
         bridge?.Dispose();
     }

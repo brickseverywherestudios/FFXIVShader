@@ -23,9 +23,10 @@ public sealed partial class DebugWindow
         ImGui.SliderInt("Quality (light paths per pixel)##core", ref s.Paths, 1, 8);
         if (ImGui.IsItemDeactivatedAfterEdit()) cfg.Save();
         ImGui.SetNextItemWidth(200);
-        ImGui.Combo("Look at##core", ref s.View, new[] { "The picture", "Before NVIDIA's clean-up", "Surface colours", "Surface directions", "Hair-edge layer", "Light only" }, 6);
+        ImGui.Combo("Look at##core", ref s.View, new[] { "The picture", "Before NVIDIA's clean-up", "Surface colours", "Surface directions", "Hair-edge layer", "Light only", "Hair strand direction", "Characters in our copy's colours", "Scenery in our copy's colours", "Scenery in our copy's directions" }, 10);
         ImGui.SameLine();
         ImGui.Checkbox("Lights off (solid things must turn black)##core", ref s.LightsOff);
+        if (ImGui.Checkbox("Real hair strands (test)##core", ref s.StrandHair)) plugin.Configuration.Save();
         ImGui.TextWrapped(plugin.Core.Numbers);
         ImGui.Separator();
     }
@@ -56,7 +57,7 @@ public sealed partial class DebugWindow
         if (ImGui.SliderFloat("Tolerance (% of distance)", ref tol, 0.5f, 10f, "%.1f")) plugin.WorldCheck.Tolerance = tol / 100f;
         DrawCharacterToggle("diag");
         var snap = RenderInfo.UseCameraSnapshot;
-        if (ImGui.Checkbox("Camera timing fix (use the game-update camera, not the live one)", ref snap))
+        if (ImGui.Checkbox("Timing fix (camera and pose as the game drew them, not live)", ref snap))
         {
             RenderInfo.UseCameraSnapshot = snap;
             plugin.Configuration.CameraSnapshot = snap;

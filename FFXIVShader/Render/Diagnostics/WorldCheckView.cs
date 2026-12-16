@@ -141,6 +141,11 @@ float4 PSMain(VsOut i) : SV_Target { return Traced.SampleLevel(PointSamp, i.uv, 
         Span<ulong> chr = stackalloc ulong[4];
         rt.GetCharacterAddresses(chr);
         for (var i = 0; i < 3; i++) list->SetComputeRootShaderResourceView((uint)(9 + i), chr[i]);
+        list->SetComputeRootShaderResourceView(12, rt.Characters.CornersAddress);
+        list->SetComputeRootShaderResourceView(13, rt.Characters.TexturesAddress);
+        Span<ulong> crowd = stackalloc ulong[5];
+        rt.Crowd.GetAddresses(crowd);
+        for (var i = 0; i < 5; i++) list->SetComputeRootShaderResourceView((uint)(14 + i), crowd[i]);
         list->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
         var done = bridge.Submit(ready);
 

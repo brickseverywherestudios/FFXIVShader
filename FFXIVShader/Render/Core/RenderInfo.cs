@@ -157,7 +157,7 @@ public static unsafe class RenderInfo
     /// </summary>
     public static RenderCamera* GetRenderCamera()
     {
-        if (UseCameraSnapshot && published >= 0) return Snapshot(published);
+        if (UseCameraSnapshot && published >= 0) return Snapshot(drawn >= 0 ? drawn : published);
         return LiveCamera();
     }
 
@@ -174,18 +174,66 @@ public static unsafe class RenderInfo
     /// <summary>Camera to the player's chest, world units (game thread, each update); -1 when unknown.</summary>
     public static volatile float PlayerFocusDistance = -1;
 
-    private static readonly nint snapshots = (nint)NativeMemory.AllocZeroed((nuint)(sizeof(RenderCamera) * 2));
+    private const int Kept = 8;
+    private static readonly nint snapshots = (nint)NativeMemory.AllocZeroed((nuint)(sizeof(RenderCamera) * Kept));
     private static volatile int published = -1;
-    private static RenderCamera* Snapshot(int i) => (RenderCamera*)snapshots + i;
+    private static RenderCamera* Snapshot(int i) => (RenderCamera*)snapshots + i % Kept;
 
-    /// <summary>Game thread, at the start of each framework update: copy the camera the last update produced.</summary>
+    /// <summary>The number of the latest snapshot (counts up with every game update); -1 = none yet.</summary>
+    public static int LatestMoment => published;
+    /// <summary>Render thread: the snapshot this frame is drawn from, found by its camera; -1 = not (yet) known.</summary>
+    public static int DrawnMoment => drawn;
+    private static volatile int drawn = -1;
+    private static int frames, lead = int.MinValue;
+    /// <summary>Frames whose moment was found, and frames where no snapshot had the drawn camera.</summary>
+    public static int MomentsFound, MomentsMissed;
+
+    /// <summary>Game thread, at the start of each framework update: keep the camera the last update produced.</summary>
     public static void SnapshotCamera()
     {
         var live = LiveCamera();
         if (live == null) return;
-        var next = published == 0 ? 1 : 0;
+        var next = published + 1;
         Buffer.MemoryCopy(live, Snapshot(next), sizeof(RenderCamera), sizeof(RenderCamera));
         published = next;
+    }
+
+    /// <summary>
+    /// Render thread, at the first scene draw of a frame: which snapshot is this frame? The game's two threads keep no
+    /// fixed distance (sometimes one update, sometimes two), so "the latest" is now and then a frame off. The camera the
+    /// game draws with says it exactly. With a still camera several fit: then the one at the usual distance.
+    /// </summary>
+    /// <param name="block">The game's CameraParameter block; starts with the view matrix, 3 rows of 4, world to view.</param>
+    public static void MatchDrawnCamera(nint block)
+    {
+        if (drawn >= 0 || published < 0) return;
+        // Copied by Windows, which answers "can't" for a bad address; reading it ourselves would take the game down.
+        var rows = stackalloc float[12];
+        if (!ReadProcessMemory(-1, block, rows, 48, out var got) || got != 48) return;
+        int last = published, best = -1;
+        for (var n = last; n > last - Kept + 2 && n >= 0; n--)         // the two oldest may be being overwritten
+        {
+            var v = Snapshot(n)->ViewMatrix;
+            var off = MathF.Abs(rows[0] - v.M11) + MathF.Abs(rows[1] - v.M21) + MathF.Abs(rows[2] - v.M31) + MathF.Abs(rows[4] - v.M12) + MathF.Abs(rows[5] - v.M22) +
+                      MathF.Abs(rows[3] - v.M41) + MathF.Abs(rows[7] - v.M42) + MathF.Abs(rows[11] - v.M43);
+            if (off > 0.0005f) continue;
+            if (best < 0) best = n;
+            else if (n - frames == lead) best = n;
+        }
+        if (best < 0) return;
+        drawn = best;
+        lead = best - frames;
+    }
+
+    [DllImport("kernel32.dll")]
+    private static extern bool ReadProcessMemory(nint process, nint address, void* to, nuint size, out nuint read);
+
+    /// <summary>Render thread, at Present.</summary>
+    public static void EndMoment()
+    {
+        if (drawn >= 0) MomentsFound++; else MomentsMissed++;
+        drawn = -1;
+        frames++;
     }
 
     /// <summary>Full text report: device, render targets, camera. Also served over IPC.</summary>

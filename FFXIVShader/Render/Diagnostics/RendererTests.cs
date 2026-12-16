@@ -104,11 +104,15 @@ float4 PSMain(VsOut i) : SV_Target
                     SetCut(c);
                 }
                 else if (w.Length == 1 && w[0] == "motion") motionRequested = true;
+                else if (w.Length == 1 && w[0] == "lamps") DumpLamps?.Invoke();
                 else if (w.Length == 3 && w[0] == "core" && int.TryParse(w[2], out var n)) SetCore(w[1], n);
             }
         }
         catch (Exception e) { Plugin.Log.Debug("run.txt: " + e.Message); }
     }
+
+    /// <summary>"lamps": write one frame's lamps to a file (LampDump).</summary>
+    public Action? DumpLamps { get; set; }
 
     /// <summary>Switch the cut test; returns the result of the one that ended ("" if none was on).</summary>
     public string SetCut(int point)
@@ -126,7 +130,7 @@ float4 PSMain(VsOut i) : SV_Target
         return result;
     }
 
-    /// <summary>"core master 1" (the main switch), "core view 5", "core lightsoff 1", "core paths 4". Logs how the state before did.</summary>
+    /// <summary>"core master 1" (the main switch), "core view 5", "core lightsoff 1", "core paths 4", "core timing 0|1". Logs how the state before did.</summary>
     private void SetCore(string what, int n)
     {
         var s = core.Settings;
@@ -135,6 +139,8 @@ float4 PSMain(VsOut i) : SV_Target
                                    $"{testClock.Elapsed.TotalMilliseconds / testFrames:0.00} ms per frame. {core.Status} {core.Numbers}");
         if (what == "master") Master?.Invoke(n != 0);
         else if (what == "view") s.View = n;
+        else if (what == "timing") RenderInfo.UseCameraSnapshot = n != 0;
+        else if (what == "strands") s.StrandHair = n != 0;
         else if (what == "lightsoff") s.LightsOff = n != 0;
         else if (what == "paths") s.Paths = n;
         testFrames = 0;
@@ -258,6 +264,10 @@ float4 PSMain(VsOut i) : SV_Target
                 ("gbuffer0.bin", (nint)rtm->GBuffers[0].Value->D3D11Texture2D),
                 ("gbuffer3.bin", (nint)rtm->GBuffers[3].Value->D3D11Texture2D),
                 ("velocity.bin", velocity == null ? 0 : (nint)velocity->D3D11Texture2D),
+                ("gbuffer2.bin", (nint)rtm->GBuffers[2].Value->D3D11Texture2D),
+                ("hair0.bin", (nint)RenderInfo.TextureAt(rtm, CoreRenderer.HairOffsets[0])->D3D11Texture2D),
+                ("hair1.bin", (nint)RenderInfo.TextureAt(rtm, CoreRenderer.HairOffsets[1])->D3D11Texture2D),
+                ("hair2.bin", (nint)RenderInfo.TextureAt(rtm, CoreRenderer.HairOffsets[2])->D3D11Texture2D),
             }, Array.Empty<(string, nint)>(), $"last {lastCamera}\nthis {thisCamera}\n");
         }
         finally { ctx->Release(); device->Release(); }

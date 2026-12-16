@@ -52,7 +52,7 @@ public sealed unsafe class CoreRenderer : IDisposable
     private float* probeMapped;
     private ulong probeFence;
 
-    private Dx12Bridge.SharedTexture? skyTex, sunTex, cloudTex, hairDistance, hair0, hair1, hair2, motion, colour, result;
+    private Dx12Bridge.SharedTexture? skyTex, sunTex, cloudTex, hairDistance, hair0, hair1, hair2, motion, colour, result, hairCover, hairDepthTex;
     private nint albedo, shineAlbedo, normalRough, depth, hitDistance;   // guides, DX12 only
     private uint width, height;
     private int inputsGeneration = -1;
@@ -63,7 +63,7 @@ public sealed unsafe class CoreRenderer : IDisposable
     private static readonly int SceneOffset = RenderInfo.OffsetOf("Unk68");
     private static readonly int VelocityOffset = RenderInfo.OffsetOf("Velocity");
     private static readonly int HairDepthOffset = RenderInfo.OffsetOf("UnkE8");
-    private static readonly int[] HairOffsets =
+    internal static readonly int[] HairOffsets =
     {
         RenderInfo.OffsetOf("semitransparentGBuffers[0]"), RenderInfo.OffsetOf("semitransparentGBuffers[1]"), RenderInfo.OffsetOf("semitransparentGBuffers[2]"),
     };
@@ -78,6 +78,7 @@ public sealed unsafe class CoreRenderer : IDisposable
         public uint Frame, Bounces, Paths, Flags;
         public float Near, MaxDistance, EmissiveStrength; public uint View;
         public Vector4 CloudMap;
+        public Vector4 HairRect, LastX, LastY, LastW, Head, HeadUp, LampGrid, HairBall;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -99,6 +100,31 @@ float4 PSMain(VsOut i) : SV_Target
     return length(float3(ndc.x * z / P11, ndc.y * z / P22, z)).xxxx;
 }";
 
+    private readonly HairDraws gameHair;
+    private readonly FullscreenPass hairDepthPass, hairSkyPass;
+    private bool overSky;                                    // something see-through or our hair may lie over the sky
+
+    // Our hair's depth into the game's, so that water, effects, haze and the camera's focus know it is there.
+    private const string HairDepthHlsl = @"
+Texture2D<float> HairDepth : register(t0);
+cbuffer Params : register(b0) { float4 Sign; };
+float PSMain(VsOut i) : SV_Depth
+{
+    float d = HairDepth.Load(int3(i.pos.xy, 0)) * Sign.x;
+    if (d <= 0) discard;
+    return d;
+}";
+    // Hair in front of the sky, over our finished sky, by how much of the pixel is hair.
+    private const string HairSkyHlsl = @"
+Texture2D<float4> Result : register(t0);
+Texture2D<float> Covered : register(t1);
+float4 PSMain(VsOut i) : SV_Target
+{
+    float c = Covered.Load(int3(i.pos.xy, 0));
+    if (c <= 0) discard;
+    return float4(max(Result.Load(int3(i.pos.xy, 0)).rgb, 0), c);
+}";
+
     private const string ComposeHlsl = @"
 Texture2D<float4> Result : register(t0);
 Texture2D<float> Depth : register(t1);
@@ -110,14 +136,17 @@ float4 PSMain(VsOut i) : SV_Target
 }";
 
     /// <param name="nvidiaFolder">NVIDIA's four files (see <see cref="Streamline"/>); not part of this repository.</param>
-    public CoreRenderer(CoreSettings settings, RtScene rt, VolumetricEffect sky, string nvidiaFolder, string logFolder)
+    public CoreRenderer(CoreSettings settings, RtScene rt, VolumetricEffect sky, HairDraws gameHair, string nvidiaFolder, string logFolder)
     {
         Settings = settings;
         this.rt = rt;
         this.sky = sky;
+        this.gameHair = gameHair;
         this.nvidiaFolder = nvidiaFolder;
         this.logFolder = logFolder;
         hairDistancePass = new FullscreenPass("Core hair distance", HairDistanceHlsl, sizeof(HairParams), FullscreenPass.WriteAll());
+        hairDepthPass = new FullscreenPass("Core hair depth", HairDepthHlsl, 16, FullscreenPass.WriteAll());
+        hairSkyPass = new FullscreenPass("Core hair over sky", HairSkyHlsl, 16, FullscreenPass.AlphaBlendRgb());
         composePass = new FullscreenPass("Core result", ComposeHlsl, 16, FullscreenPass.OverwriteRgb());
     }
 
@@ -126,8 +155,16 @@ float4 PSMain(VsOut i) : SV_Target
     {
         if (cmd->RenderTargetCount < 1) return;
         var rtm = RenderTargetManager.Instance();
-        if (rtm == null || !Cut.OnSetTarget(rtm, (nint)cmd->RenderTargets[0].Value) || broken) return;
-        try { Run(rtm); }
+        if (rtm == null) return;
+        var target = (nint)cmd->RenderTargets[0].Value;
+        var cut = Cut.OnSetTarget(rtm, target);
+        if (broken) return;
+        try
+        {
+            if (cut) Run(rtm);
+            // From here on the game would draw its see-through layer (hair edges, leaf edges) over ours, in its own light.
+            if (cut && shownThisFrame) gameHair.SkipLayer = true;
+        }
         catch (Exception e) { Fail(e.Message); }
     }
 
@@ -140,8 +177,10 @@ float4 PSMain(VsOut i) : SV_Target
 
     private void Run(RenderTargetManager* rtm)
     {
-        if (!SunState.Valid || !SunState.Outdoors) { Status = "Outdoors only for now: the game's picture."; return; }
-        if (sky.SkyEnvironment == null || sky.SunLight == null) { Status = "Waiting for the first sky (needs Atmosphere on)."; return; }
+        var outdoors = SunState.Valid && SunState.Outdoors;
+        var indoors = !outdoors && SunState.Indoors;
+        if (!outdoors && !indoors) { Status = "Just arrived: finding out if this is a room or outdoors."; return; }
+        if (outdoors && (sky.SkyEnvironment == null || sky.SunLight == null)) { Status = "Waiting for the first sky (needs Atmosphere on)."; return; }
         if (!rt.EnsureBridge()) { Status = "DX12 unavailable: " + rt.Status; return; }
         var bridge = rt.Bridge!;
         rt.ProcessPendingWorld();
@@ -174,8 +213,8 @@ float4 PSMain(VsOut i) : SV_Target
         D3DUtil.GetGameDevice(out var ctx, out var dev);
         try
         {
-            CopyTo(ctx, skyTex!, sky.SkyEnvironment.Texture);
-            CopyTo(ctx, sunTex!, sky.SunLight.Texture);
+            if (sky.SkyEnvironment is { } environment) CopyTo(ctx, skyTex!, environment.Texture);
+            if (sky.SunLight is { } sunLight) CopyTo(ctx, sunTex!, sunLight.Texture);
             if (sky.CloudShadowMap is { } clouds) CopyTo(ctx, cloudTex!, clouds.Texture);
             CopyTo(ctx, hair0!, h0->D3D11Texture2D);
             CopyTo(ctx, hair1!, h1->D3D11Texture2D);
@@ -194,24 +233,41 @@ float4 PSMain(VsOut i) : SV_Target
             InvView0 = new Vector4(inv.M11, inv.M12, inv.M13, 0), InvView1 = new Vector4(inv.M21, inv.M22, inv.M23, 0),
             InvView2 = new Vector4(inv.M31, inv.M32, inv.M33, 0), InvView3 = new Vector4(inv.M41, inv.M42, inv.M43, 1),
             ViewX = new Vector4(v.M11, v.M21, v.M31, v.M41), ViewY = new Vector4(v.M12, v.M22, v.M32, v.M42), ViewZ = new Vector4(v.M13, v.M23, v.M33, v.M43),
-            SunDir = SunState.ToVisibleBody, SunCosAngle = MathF.Cos(0.5f * MathF.PI / 180),
-            Frame = frame, Bounces = (uint)Math.Clamp(s.Bounces, 1, 8), Paths = (uint)Math.Clamp(PhotoMode.Active ? s.Paths * 4 : s.Paths, 1, 16), Flags = s.LightsOff ? 1u : 0,
-            Near = cam->NearPlane, MaxDistance = 2000, EmissiveStrength = 1, View = (uint)Math.Clamp(s.View, 0, 5),
-            CloudMap = sky.CloudShadowMap != null ? sky.CloudMapParams with { W = sky.CloudMapParams.W > 0 ? 1 : 0 } : Vector4.Zero,
+            SunDir = outdoors ? SunState.ToVisibleBody : Vector3.UnitY, SunCosAngle = MathF.Cos(0.5f * MathF.PI / 180),
+            Frame = frame, Bounces = (uint)Math.Clamp(s.Bounces, 1, 8), Paths = (uint)Math.Clamp(PhotoMode.Active ? s.Paths * 4 : s.Paths, 1, 16), Flags = (s.LightsOff ? 1u : 0) | (indoors ? 4u : 0),
+            Near = cam->NearPlane, MaxDistance = 2000, EmissiveStrength = 1, View = (uint)Math.Clamp(s.View, 0, 9),
+            CloudMap = outdoors && sky.CloudShadowMap != null ? sky.CloudMapParams with { W = sky.CloudMapParams.W > 0 ? 1 : 0 } : Vector4.Zero,
         };
         if (!streamline.SetOptions(w, h, 6, v, inv)) { Fail(streamline.Error); return; }
+        var lastVp = ranLastFrame ? lastViewProjection : default;
         var constants = CameraConstants(cam, v, inv, w, h);
+        if (!ranLastFrame) lastVp = lastViewProjection;
+        p.LastX = new Vector4(lastVp.M11, lastVp.M21, lastVp.M31, lastVp.M41);
+        p.LastY = new Vector4(lastVp.M12, lastVp.M22, lastVp.M32, lastVp.M42);
+        p.LastW = new Vector4(lastVp.M14, lastVp.M24, lastVp.M34, lastVp.M44);
 
         var ready = bridge.SignalFromDx11();
         var list = bridge.Begin();
         var slot = bridge.CurrentSlot;
+        rt.Characters.StrandsWanted = s.StrandHair;
+        var eye = new Vector3(inv.M41, inv.M42, inv.M43);
+        rt.Characters.CameraDistance = PhotoMode.Active || rt.Characters.HairPositions.Length == 0 ? 0 : Vector3.Distance(eye, rt.Characters.HairPositions[0]);
+        GpuTimes.Init(bridge, bridge.TicksPerSecond);
+        GpuTimes.Begin(list, slot);
         var tlas = rt.PrepareFrame(list);
+        // Our hair only where the game's was really taken out of this frame (it isn't when it is off-screen either).
+        overSky = true;
+        var ownHair = rt.Characters.StrandsInScene && gameHair.Hidden;
+        if (ownHair) { p.Flags |= 2; p.HairRect = HairOnScreen(v, p.P11, p.P22, w, h); p.HairBall = HairBall(); p.Head = rt.Characters.HeadCentre; p.HeadUp = new Vector4(rt.Characters.HeadUp, 0); }
+        rt.Lamps.Upload(bridge, slot);
+        p.LampGrid = rt.Lamps.Grid;
         *(Params*)(paramsMapped + slot * ParamsSlot) = p;
         Barrier(list, probe, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
         list->CopyBufferRegion(probe, 0, probeZero, 0, 256);
         Barrier(list, probe, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         Barrier(list, colour!.Resource12, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         Barrier(list, result!.Resource12, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        foreach (var t in new[] { motion!, hairCover!, hairDepthTex! }) Barrier(list, t.Resource12, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
         list->SetComputeRootSignature(rootSignature);
         var heaps = stackalloc ID3D12DescriptorHeap*[1] { heap };
@@ -225,15 +281,29 @@ float4 PSMain(VsOut i) : SV_Target
         for (var i = 0; i < 3; i++) list->SetComputeRootShaderResourceView((uint)(9 + i), chr[i]);
         list->SetComputeRootUnorderedAccessView(12, chr[3]);
         list->SetComputeRootUnorderedAccessView(13, probe->GetGPUVirtualAddress());
+        list->SetComputeRootShaderResourceView(14, rt.Characters.CornersAddress);
+        list->SetComputeRootShaderResourceView(15, rt.Characters.TexturesAddress);
+        list->SetComputeRootShaderResourceView(16, rt.Characters.StrandVertsAddress);
+        list->SetComputeRootShaderResourceView(17, rt.Characters.StrandSegmentsAddress);
+        list->SetComputeRootShaderResourceView(18, rt.Characters.LastStrandVertsAddress);
+        list->SetComputeRootShaderResourceView(19, rt.Characters.LastPositionsAddress);
+        list->SetComputeRootShaderResourceView(20, rt.Lamps.LampsAddress);
+        list->SetComputeRootShaderResourceView(21, rt.Lamps.CellsAddress);
+        list->SetComputeRootShaderResourceView(22, rt.Lamps.ListAddress);
+        Span<ulong> crowd = stackalloc ulong[5];
+        rt.Crowd.GetAddresses(crowd);
+        for (var i = 0; i < 5; i++) list->SetComputeRootShaderResourceView((uint)(23 + i), crowd[i]);
         list->SetPipelineState(pipeline);
         list->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
         var all = new D3D12_RESOURCE_BARRIER { Type = D3D12_RESOURCE_BARRIER_TYPE_UAV };
         list->ResourceBarrier(1, &all);
+        foreach (var t in new[] { motion!, hairCover!, hairDepthTex! }) Barrier(list, t.Resource12, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
         Barrier(list, probe, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
         list->CopyBufferRegion(probeReadback, 0, probe, 0, 256);
         Barrier(list, probe, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
         const uint Uav = (uint)D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        GpuTimes.Mark(list, "light");
         var ok = s.View != 0 || streamline.Evaluate(list, frame, constants, new[]
         {
             (Streamline.Buffer.Input, (nint)colour.Resource12, Uav, w, h), (Streamline.Buffer.Output, (nint)result.Resource12, Uav, w, h),
@@ -243,6 +313,8 @@ float4 PSMain(VsOut i) : SV_Target
         });
         Barrier(list, colour.Resource12, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
         Barrier(list, result.Resource12, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+        GpuTimes.Mark(list, "NVIDIA clean-up");
+        GpuTimes.End(list);
         var done = bridge.Submit(ready);
         bridge.WaitInDx11(done);
         if (probeFence == 0 || bridge.IsDone(probeFence))
@@ -260,9 +332,55 @@ float4 PSMain(VsOut i) : SV_Target
         var none = Vector4.Zero;
         Span<nint> composeIn = stackalloc nint[] { (nint)(s.View == 0 ? result : colour).View11.Srv, FullscreenPass.Srv(rtm->DepthStencil) };
         if (!composePass.Draw(scene, composeIn, &none)) { Fail("result: " + composePass.Error); return; }
+        if (ownHair)
+        {
+            var sign = new Vector4(1, 0, 0, 0);
+            Span<nint> depthIn = stackalloc nint[] { (nint)hairDepthTex!.View11.Srv };
+            if (!hairDepthPass.DrawDepth(rtm->DepthStencil, depthIn, &sign)) { Fail("hair depth: " + hairDepthPass.Error); return; }
+        }
         shownThisFrame = true;
-        Status = $"Running: {p.Paths} light paths per pixel.";
+        Status = $"Running{(indoors ? " indoors" : "")}: {p.Paths} light paths per pixel.";
     }
+
+    /// <summary>A ball around all our hair (centre, radius): rays that miss it needn't look for strands.</summary>
+    private Vector4 HairBall()
+    {
+        Vector3 min = new(1e9f), max = new(-1e9f);
+        foreach (var p in rt.Characters.HairPositions) { min = Vector3.Min(min, p); max = Vector3.Max(max, p); }
+        return new Vector4((min + max) * 0.5f, (max - min).Length() * 0.5f + Swing);
+    }
+
+    /// <summary>The part of the screen our hair can be in: its ribbons' corners, and room around them to swing.</summary>
+    private const float Swing = 0.15f;                       // metres
+    private Vector4 HairOnScreen(Matrix4x4 view, float p11, float p22, uint w, uint h)
+    {
+        Vector2 min = new(1e9f), max = new(-1e9f);
+        foreach (var p in rt.Characters.HairPositions)
+        {
+            var v = Vector3.Transform(p, view);
+            if (v.Z > -0.1f) return new Vector4(0, 0, w, h);             // beside or behind the camera: look everywhere
+            var at = new Vector2((0.5f + 0.5f * v.X * p11 / -v.Z) * w, (0.5f - 0.5f * v.Y * p22 / -v.Z) * h);
+            var around = new Vector2(Swing * p11 / -v.Z * 0.5f * w);
+            min = Vector2.Min(min, at - around);
+            max = Vector2.Max(max, at + around);
+        }
+        return new Vector4(min.X, min.Y, max.X, max.Y);
+    }
+
+    /// <summary>Right after our sky went into the picture: our hair in front of it.</summary>
+    public void HairOverSky(RenderCommandSetTarget* cmd)
+    {
+        if (!overSky || !shownThisFrame || broken || cmd->RenderTargetCount < 1) return;
+        var rtm = RenderTargetManager.Instance();
+        if (rtm == null || (nint)cmd->RenderTargets[0].Value != (nint)RenderInfo.TextureAt(rtm, SceneDoneOffset)) return;
+        overSky = false;
+        var sign = new Vector4(-1, 0, 0, 0);
+        Span<nint> inputs = stackalloc nint[] { (nint)(Settings.View == 0 ? result : colour)!.View11.Srv, (nint)hairCover!.View11.Srv };
+        Span<nint> depthIn = stackalloc nint[] { (nint)hairDepthTex!.View11.Srv };
+        if (!hairSkyPass.Draw(RenderInfo.TextureAt(rtm, SceneOffset), inputs, &sign)) Fail("hair over the sky: " + hairSkyPass.Error);
+        else if (!hairDepthPass.DrawDepth(rtm->DepthStencil, depthIn, &sign)) Fail("hair depth: " + hairDepthPass.Error);
+    }
+    private static readonly int SceneDoneOffset = RenderInfo.OffsetOf("Unk260");
 
     /// <summary>World to view, with the unused 4th column cleared (the game leaves zeros there).</summary>
     private static Matrix4x4 ViewOf(FFXIVClientStructs.FFXIV.Client.Graphics.Render.Camera* cam)
@@ -298,9 +416,23 @@ float4 PSMain(VsOut i) : SV_Target
     {
         var f = probeMapped;
         Brightest = f[0];
+        var u = (uint*)f;
+        if (rt.Characters.Speed > 0.02f && u[20] > 0) { walkFrames++; walkGap += u[21] / 100.0 / u[20]; walkBad = Math.Max(walkBad, 100.0 * u[22] / u[20]); }
         Numbers = FormattableString.Invariant($"Brightest solid pixel {f[0]:G4}. Middle of the screen: picture {f[4]:G3} {f[5]:G3} {f[6]:G3}, distance {f[7]:G3}; ") +
-                  FormattableString.Invariant($"light {f[8]:G3} {f[9]:G3} {f[10]:G3}, roughness {f[11]:F2}, material {f[15]:F0}; sun {f[12]:G3} {f[13]:G3} {f[14]:G3}; sky overhead {f[16]:G3} {f[17]:G3} {f[18]:G3}.");
+                  FormattableString.Invariant($"light {f[8]:G3} {f[9]:G3} {f[10]:G3}, roughness {f[11]:F2}, material {f[15]:F0}; sun {f[12]:G3} {f[13]:G3} {f[14]:G3}; sky overhead {f[16]:G3} {f[17]:G3} {f[18]:G3}.") + CopyFit((uint*)f) +
+                  (walkFrames == 0 ? "" : FormattableString.Invariant($" Moving ({walkFrames} frames): {walkGap / walkFrames:F1} mm, at worst {walkBad:F0}% too far apart.")) +
+                  FormattableString.Invariant($" Moment found in {RenderInfo.MomentsFound} frames, missed in {RenderInfo.MomentsMissed}. Lamps: {rt.Lamps.Used} of {rt.Lamps.Found}. {rt.Crowd.Status} ") + GpuTimes.Text;
     }
+
+    private int walkFrames;
+    private double walkGap, walkBad;
+
+    /// <summary>How well our copy of the character lines up with the drawn one (average gap; share too far apart to use).</summary>
+    private static string CopyFit(uint* u) => u[20] == 0 ? "" :
+        FormattableString.Invariant($" Character copy off by {u[21] / 100.0 / u[20]:F1} mm on average, {100.0 * u[22] / u[20]:F1}% too far apart.") +
+        (u[25] == 0 ? "" : FormattableString.Invariant($" Others: {u[26] / 100.0 / u[25]:F1} mm, {100.0 * u[27] / u[25]:F1}% too far apart.")) +
+        (u[28] == 0 ? "" : FormattableString.Invariant($" Scenery copy: colour off by {u[29] / 10.0 / u[28]:F1}% (old way {u[30] / 10.0 / u[28]:F1}%), direction {u[31] / 10.0 / u[28]:F1} degrees without bumps, {u[32] / 10.0 / u[28]:F1} with, {u[33] / 10.0 / u[28]:F1} with u turned round, roughness {u[34] / 10.0 / u[28]:F1}%, tint {u[35] / 10.0 / u[28]:F1}%.")) +
+        (u[23] == 0 ? "" : FormattableString.Invariant($" Hair: {100.0 * u[24] / u[23]:F0}% of looks hit a strand."));
 
     private static void Barrier(ID3D12GraphicsCommandList4* list, ID3D12Resource* r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to)
     {
@@ -326,7 +458,7 @@ float4 PSMain(VsOut i) : SV_Target
             Check(device->CreateComputePipelineState(&desc, __uuidof<ID3D12PipelineState>(), (void**)&pso), "pipeline");
             pipeline = pso;
         }
-        var hd = new D3D12_DESCRIPTOR_HEAP_DESC { Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors = 18, Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE };
+        var hd = new D3D12_DESCRIPTOR_HEAP_DESC { Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors = 21, Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE };
         ID3D12DescriptorHeap* hp;
         Check(device->CreateDescriptorHeap(&hd, __uuidof<ID3D12DescriptorHeap>(), (void**)&hp), "descriptor heap");
         heap = hp;
@@ -362,7 +494,9 @@ float4 PSMain(VsOut i) : SV_Target
         hair0 = bridge.CreateSharedTexture(w, h, Format(h0), dx12Writes: false);
         hair1 = bridge.CreateSharedTexture(w, h, Format(h1), dx12Writes: false);
         hair2 = bridge.CreateSharedTexture(w, h, Format(h2), dx12Writes: false);
-        motion = bridge.CreateSharedTexture(w, h, Format(velocity), dx12Writes: false);
+        motion = bridge.CreateSharedTexture(w, h, Format(velocity), dx12Writes: true);
+        hairCover = bridge.CreateSharedTexture(w, h, DXGI_FORMAT_R16_FLOAT, dx12Writes: true);
+        hairDepthTex = bridge.CreateSharedTexture(w, h, DXGI_FORMAT_R32_FLOAT, dx12Writes: true);
         colour = bridge.CreateSharedTexture(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, dx12Writes: true);
         result = bridge.CreateSharedTexture(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, dx12Writes: true);
         albedo = (nint)bridge.CreateTexture(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -371,7 +505,7 @@ float4 PSMain(VsOut i) : SV_Target
         depth = (nint)bridge.CreateTexture(w, h, DXGI_FORMAT_R32_FLOAT);
         hitDistance = (nint)bridge.CreateTexture(w, h, DXGI_FORMAT_R16_FLOAT);
 
-        // The descriptor table of Core.hlsl: t1..t4, t16..t23, u0..u5.
+        // The descriptor table of Core.hlsl: t1..t4, t16..t23, u0..u8.
         var device = bridge.Device;
         var step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         var cpu = heap->GetCPUDescriptorHandleForHeapStart();
@@ -385,6 +519,7 @@ float4 PSMain(VsOut i) : SV_Target
                  {
                      ((nint)colour.Resource12, DXGI_FORMAT_R16G16B16A16_FLOAT), (albedo, DXGI_FORMAT_R16G16B16A16_FLOAT), (shineAlbedo, DXGI_FORMAT_R16G16B16A16_FLOAT),
                      (normalRough, DXGI_FORMAT_R16G16B16A16_FLOAT), (depth, DXGI_FORMAT_R32_FLOAT), (hitDistance, DXGI_FORMAT_R16_FLOAT),
+                     ((nint)motion.Resource12, motion.Format), ((nint)hairCover.Resource12, DXGI_FORMAT_R16_FLOAT), ((nint)hairDepthTex.Resource12, DXGI_FORMAT_R32_FLOAT),
                  })
         {
             var uav = new D3D12_UNORDERED_ACCESS_VIEW_DESC { Format = format, ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D };
@@ -395,8 +530,8 @@ float4 PSMain(VsOut i) : SV_Target
 
     private void ReleaseTextures()
     {
-        foreach (var t in new[] { skyTex, sunTex, cloudTex, hairDistance, hair0, hair1, hair2, motion, colour, result }) t?.Dispose();
-        skyTex = sunTex = cloudTex = hairDistance = hair0 = hair1 = hair2 = motion = colour = result = null;
+        foreach (var t in new[] { skyTex, sunTex, cloudTex, hairDistance, hair0, hair1, hair2, motion, colour, result, hairCover, hairDepthTex }) t?.Dispose();
+        skyTex = sunTex = cloudTex = hairDistance = hair0 = hair1 = hair2 = motion = colour = result = hairCover = hairDepthTex = null;
         foreach (var r in new[] { albedo, shineAlbedo, normalRough, depth, hitDistance })
             if (r != 0) ((ID3D12Resource*)r)->Release();
         albedo = shineAlbedo = normalRough = depth = hitDistance = 0;
@@ -421,10 +556,13 @@ float4 PSMain(VsOut i) : SV_Target
     public void Dispose()
     {
         rt.Bridge?.WaitIdle();
+        GpuTimes.Dispose();
         streamline.Dispose();
         ReleaseTextures();
         hairDistancePass.Dispose();
         composePass.Dispose();
+        hairDepthPass.Dispose();
+        hairSkyPass.Dispose();
         D3DUtil.Release(ref heap);
         D3DUtil.Release(ref pipeline);
         D3DUtil.Release(ref rootSignature);

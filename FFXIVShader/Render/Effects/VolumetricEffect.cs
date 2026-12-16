@@ -644,7 +644,7 @@ float4 PSMain(VsOut i) : SV_Target
     // How bright our light is: constants of ours, never measured from the game (docs/renderer-plan.md, rule 1). One
     // number for all colours of sky and sun, chosen so that water and effects, which the game still draws, fit in.
     private const float SkyScale = 0.4f;
-    private static readonly Vector3 NightSky = new(0.020f, 0.032f, 0.055f);
+    private static readonly Vector3 NightSky = new(0.040f, 0.064f, 0.110f);   // moonlight follows from it
 
     private readonly FullscreenPass skyEnvPass, sunLightPass;
     private readonly OwnTexture skyEnv = new(DXGI_FORMAT_R16G16B16A16_FLOAT), sunLight = new(DXGI_FORMAT_R16G16B16A16_FLOAT);

@@ -25,7 +25,7 @@ public sealed unsafe class WorldCapture
     {
         public string Path = "";
         public float[] Positions = Array.Empty<float>(); // xyz per vertex, model space
-        public float[] Uvs = Array.Empty<float>();       // per vertex: u, v (first UV set), smooth normal (octahedral x, y)
+        public float[] Uvs = Array.Empty<float>();       // per vertex 8: u, v, smooth normal (octahedral x, y); second u, v, share of the second layer, 0
         public uint[] Indices = Array.Empty<uint>();     // model-local vertex indices
         public List<Part> Parts = new();                 // one per mesh: its index range and material
         public Vector3 Min, Max;
@@ -36,7 +36,19 @@ public sealed unsafe class WorldCapture
 
     /// <summary>What a ray hit needs of a material: diffuse texture, cut-out threshold, tint and glow.</summary>
     /// <summary>IsWater: a water surface (water/river shader): see-through for rays, a mirror for reflections.</summary>
-    public readonly record struct MaterialInfo(int Texture, float AlphaThreshold, Vector3 DiffuseColor, Vector3 EmissiveColor, bool IsWater = false);
+    public readonly record struct MaterialInfo(int Texture, float AlphaThreshold, Vector3 DiffuseColor, Vector3 EmissiveColor, bool IsWater = false)
+    {
+        /// <summary>Bumps, roughness and tint of the shine in one picture (R, G = normal, B = roughness, A = tint); -1 = none.</summary>
+        public int Surface { get; init; } = -1;
+        /// <summary>Second layer, painted over the first by the vertex colour's alpha; -1 = none.</summary>
+        public int Texture2 { get; init; } = -1;
+        public int Surface2 { get; init; } = -1;
+        public Vector3 DiffuseColor2 { get; init; } = Vector3.One;
+        /// <summary>How often the pictures repeat: first layer (x, y), second (z, w).</summary>
+        public Vector4 ColourScale { get; init; } = Vector4.One;
+        public Vector4 SurfaceScale { get; init; } = Vector4.One;
+        public Vector2 Bumpiness { get; init; } = Vector2.One;
+    }
 
     /// <summary>A diffuse texture, decoded to a small BGRA8 mip (at most 256 px).</summary>
     public sealed class TextureData
@@ -49,6 +61,10 @@ public sealed unsafe class WorldCapture
     private const uint AlphaThresholdId = 0x29AC0223;
     /// <summary>Material constants g_DiffuseColor and g_EmissiveColor (CRC ids, bg.shpk).</summary>
     private const uint DiffuseColorId = 0x2C2A34DD, EmissiveColorId = 0x38A64362;
+
+    // Material constants and samplers of bg.shpk by the CRC of their names (docs/findings.md, "Scenery surfaces").
+    private const uint ColourScaleId = 0xA5D02C52, NormalScaleUvId = 0xBB99CF76, MultiDiffuseId = 0x3F8AC211, NormalStrengthId = 0xB5545FBB, MultiNormalStrengthId = 0x793AC5A3;
+    private const uint ColourMap1 = 0x6968DF0A, NormalMap0 = 0xAAB4D9E9, NormalMap1 = 0xDDB3E97F, SpecularMap0 = 0x1BBC2F12, SpecularMap1 = 0x6CBB1F84;
 
     public readonly record struct Instance(string Path, Matrix4x4 World, bool IsTerrain, Vector3 TerrainCentre);
 
@@ -212,6 +228,7 @@ public sealed unsafe class WorldCapture
                     var nrm = v.Normal ?? Vector3.Zero;
                     var oct = Octahedral(new Vector3(nrm.X, nrm.Y, nrm.Z));
                     uvs.Add(uv.X); uvs.Add(uv.Y); uvs.Add(oct.X); uvs.Add(oct.Y);
+                    uvs.Add(uv.Z); uvs.Add(uv.W); uvs.Add(Math.Clamp(v.Color?.W ?? 0, 0, 1)); uvs.Add(0);
                     var p3 = new Vector3(p.X, p.Y, p.Z);
                     min = Vector3.Min(min, p3);
                     max = Vector3.Max(max, p3);
@@ -246,6 +263,9 @@ public sealed unsafe class WorldCapture
             var threshold = 0f;
             var diffuseColor = Vector3.One;
             var emissive = Vector3.Zero;
+            Vector4 colourScale = Vector4.One, surfaceScale = Vector4.One;
+            var diffuse2 = Vector3.One;
+            var bumps = Vector2.One;
             var file = material.File;
             if (file?.Constants != null)
                 foreach (var c in file.Constants)
@@ -256,13 +276,29 @@ public sealed unsafe class WorldCapture
                         diffuseColor = new Vector3(file.ShaderValues[o], file.ShaderValues[o + 1], file.ShaderValues[o + 2]);
                     else if (c.ConstantId == EmissiveColorId && c.ValueSize >= 12)
                         emissive = new Vector3(file.ShaderValues[o], file.ShaderValues[o + 1], file.ShaderValues[o + 2]);
+                    else if (c.ConstantId == MultiDiffuseId && c.ValueSize >= 12)
+                        diffuse2 = new Vector3(file.ShaderValues[o], file.ShaderValues[o + 1], file.ShaderValues[o + 2]);
+                    else if (c.ConstantId == ColourScaleId && c.ValueSize >= 16)
+                        colourScale = new Vector4(file.ShaderValues[o], file.ShaderValues[o + 1], file.ShaderValues[o + 2], file.ShaderValues[o + 3]);
+                    else if (c.ConstantId == NormalScaleUvId && c.ValueSize >= 16)
+                        surfaceScale = new Vector4(file.ShaderValues[o], file.ShaderValues[o + 1], file.ShaderValues[o + 2], file.ShaderValues[o + 3]);
+                    else if (c.ConstantId == NormalStrengthId && c.ValueSize >= 4) bumps.X = file.ShaderValues[o];
+                    else if (c.ConstantId == MultiNormalStrengthId && c.ValueSize >= 4) bumps.Y = file.ShaderValues[o];
                 }
             var diffuse = material.Textures?.FirstOrDefault(t => t.TextureUsageSimple == Lumina.Models.Materials.Texture.Usage.Diffuse);
             var tex = diffuse == null ? -1 : LoadTexture(data, diffuse.TexturePath, result);
             var shader = material.ShaderPack ?? "";
             var isWater = shader.Contains("water", StringComparison.OrdinalIgnoreCase) || shader.Contains("river", StringComparison.OrdinalIgnoreCase);
             index = result.Materials.Count;
-            result.Materials.Add(new MaterialInfo(tex, threshold, diffuseColor, emissive, isWater));
+            string Map(uint sampler) => material.Textures?.FirstOrDefault(t => (uint)t.TextureUsageRaw == sampler)?.TexturePath ?? "";
+            var second = Map(ColourMap1);
+            result.Materials.Add(new MaterialInfo(tex, threshold, diffuseColor, emissive, isWater)
+            {
+                Surface = LoadSurface(data, Map(NormalMap0), Map(SpecularMap0), result),
+                Texture2 = IsReal(second) ? LoadTexture(data, second, result) : -1,
+                Surface2 = IsReal(second) ? LoadSurface(data, Map(NormalMap1), Map(SpecularMap1), result) : -1,
+                DiffuseColor2 = diffuse2, ColourScale = colourScale * surfaceScale, SurfaceScale = surfaceScale, Bumpiness = bumps,
+            });
             if (isWater) result.WaterMaterials++;
             if (threshold > 0) result.CutoutMaterials++;
             if (emissive.X + emissive.Y + emissive.Z > 0.001f) result.GlowingMaterials++;
@@ -286,6 +322,52 @@ public sealed unsafe class WorldCapture
         n /= l;
         if (n.Z >= 0) return new Vector2(n.X, n.Y);
         return new Vector2((1 - MathF.Abs(n.Y)) * MathF.Sign(n.X == 0 ? 1 : n.X), (1 - MathF.Abs(n.X)) * MathF.Sign(n.Y == 0 ? 1 : n.Y));
+    }
+
+    private static bool IsReal(string path) => path.Length > 0 && !path.Contains("/dummy", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>The normal and the "specular" picture (g = roughness, b = tint of the shine) in one, at most 128 px.</summary>
+    private static int LoadSurface(Lumina.GameData data, string normal, string specular, Result result)
+    {
+        if (!IsReal(normal)) normal = "";
+        if (!IsReal(specular)) specular = "";
+        if (normal.Length == 0 && specular.Length == 0) return -1;
+        var key = normal + "|" + specular;
+        if (result.TextureIndex.TryGetValue(key, out var existing)) return existing;
+        TextureData? Read(string path)
+        {
+            try
+            {
+                var tex = path.Length == 0 ? null : data.GetFile<Lumina.Data.Files.TexFile>(path);
+                if (tex == null) return null;
+                var mip = 0;
+                while (mip + 1 < tex.Header.MipCount && Math.Max(tex.TextureBuffer.WidthOfMipmap(mip), tex.TextureBuffer.HeightOfMipmap(mip)) > 128) mip++;
+                var small = tex.TextureBuffer.Filter(mip, 0, Lumina.Data.Files.TexFile.TextureFormat.B8G8R8A8);
+                return new TextureData { Width = small.Width, Height = small.Height, Bgra = small.RawData };
+            }
+            catch (Exception e) { Plugin.Log.Debug($"Texture load failed {path}: {e.Message}"); return null; }
+        }
+        TextureData? n = Read(normal), s = Read(specular);
+        var size = n ?? s;
+        var index = -1;
+        if (size != null)
+        {
+            var both = new TextureData { Width = size.Width, Height = size.Height, Bgra = new byte[size.Width * size.Height * 4] };
+            for (var y = 0; y < size.Height; y++)
+            for (var x = 0; x < size.Width; x++)
+            {
+                var o = (y * size.Width + x) * 4;
+                both.Bgra[o + 2] = n == null ? (byte)128 : n.Bgra[o + 2];
+                both.Bgra[o + 1] = n == null ? (byte)128 : n.Bgra[o + 1];
+                var at = s == null ? 0 : (y * s.Height / size.Height * s.Width + x * s.Width / size.Width) * 4;
+                both.Bgra[o] = s == null ? (byte)180 : s.Bgra[at + 1];              // roughness
+                both.Bgra[o + 3] = s == null ? (byte)0 : s.Bgra[at];                // tint
+            }
+            index = result.Textures.Count;
+            result.Textures.Add(both);
+        }
+        result.TextureIndex[key] = index;
+        return index;
     }
 
     private static int LoadTexture(Lumina.GameData data, string path, Result result)
