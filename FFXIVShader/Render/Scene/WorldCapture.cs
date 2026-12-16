@@ -82,6 +82,8 @@ public sealed unsafe class WorldCapture
     }
 
     public volatile bool Requested;
+    /// <summary>Take the grass along (takes effect with the next capture).</summary>
+    public bool Grass = true;
     public string Status { get; private set; } = "Not captured yet.";
     /// <summary>Set when a capture finished; taken (and cleared) by the DX12 side.</summary>
     public volatile Result? Completed;
@@ -187,6 +189,11 @@ public sealed unsafe class WorldCapture
                 result.Geometries[inst.Path] = g;
                 result.Triangles += g.Indices.Length / 3;
                 if (++done % 100 == 0) Status = $"Loading models: {done} unique so far...";
+            }
+            if (Grass)
+            {
+                try { Plugin.Log.Information("Grass: " + GrassCapture.Add(data, result, p => LoadGeometry(data, p, result), p => LoadTexture(data, p, result, 1024))); }
+                catch (Exception e) { Plugin.Log.Error(e, "Grass"); }
             }
             // Drop instances whose model failed or has no triangles.
             result.Instances.RemoveAll(i => result.Geometries[i.Path].Indices.Length == 0);
@@ -370,7 +377,7 @@ public sealed unsafe class WorldCapture
         return index;
     }
 
-    private static int LoadTexture(Lumina.GameData data, string path, Result result)
+    private static int LoadTexture(Lumina.GameData data, string path, Result result, int most = 256)
     {
         if (result.TextureIndex.TryGetValue(path, out var existing)) return existing;
         var index = -1;
@@ -379,10 +386,10 @@ public sealed unsafe class WorldCapture
             var tex = data.GetFile<Lumina.Data.Files.TexFile>(path);
             if (tex != null)
             {
-                // Smallest mip that is still at least 256 px on its long side (or the top one if smaller).
+                // First mip that is at most this many px on its long side (or the top one if smaller).
                 var buffer = tex.TextureBuffer;
                 var mip = 0;
-                while (mip + 1 < tex.Header.MipCount && Math.Max(buffer.WidthOfMipmap(mip), buffer.HeightOfMipmap(mip)) > 256) mip++;
+                while (mip + 1 < tex.Header.MipCount && Math.Max(buffer.WidthOfMipmap(mip), buffer.HeightOfMipmap(mip)) > most) mip++;
                 var small = buffer.Filter(mip, 0, Lumina.Data.Files.TexFile.TextureFormat.B8G8R8A8);
                 index = result.Textures.Count;
                 result.Textures.Add(new TextureData { Width = small.Width, Height = small.Height, Bgra = small.RawData });

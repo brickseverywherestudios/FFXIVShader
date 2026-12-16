@@ -49,7 +49,7 @@ Where our renderer can't run (indoors for now, or while loading) the game's pict
   (the hooks), `Dx12Bridge` (DX12 device, shared textures, fence), `FullscreenPass`, `OwnTexture`, `StateBlock`,
   `D3DUtil`, `RenderInfo` (the game's textures by name, the camera), `PhotoMode` (is the camera still).
 - `Render/Scene`: `RtScene` (owns the DX12 bridge and the 3D copy, copies the world again after a zone change, the
-  G-buffer copies), `WorldCapture` / `WorldAccel` (scenery), `CharacterScene`, `CharacterModel`, `RaceDeformer` (your
+  G-buffer copies), `WorldCapture` / `WorldAccel` (scenery), `GrassCapture`, `CharacterScene`, `CharacterModel`, `RaceDeformer` (your
   character, posed every frame), `CrowdScene` (everyone else), `StrandGrowth` / `StrandHair` (your hair strands), `LightCapture` (the game's lamps), `SunState`, `SunShadow`,
   `WeatherClouds`.
 - `Render/Effects`: `VolumetricEffect` (+ `CloudNoise`), `ToneMapEffect` (+ `CinematicPost`).

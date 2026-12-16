@@ -27,6 +27,11 @@ public sealed partial class DebugWindow
         ImGui.SameLine();
         ImGui.Checkbox("Lights off (solid things must turn black)##core", ref s.LightsOff);
         if (ImGui.Checkbox("Real hair strands (test)##core", ref s.StrandHair)) plugin.Configuration.Save();
+        if (ImGui.Checkbox("Grass shadows and reflections##core", ref s.Grass))
+        {
+            plugin.Configuration.Save();
+            plugin.Scene.Capture.Requested = true;
+        }
         ImGui.TextWrapped(plugin.Core.Numbers);
         ImGui.Separator();
     }

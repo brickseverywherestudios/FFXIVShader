@@ -393,6 +393,19 @@ From the 5-output shaders, checked in game against `gBuffers[2]`. Everything lin
   Rule: in a hook, never go past a count the game gives, and copy from addresses we found ourselves with
   ReadProcessMemory, which fails instead of crashing.
 
+## Grass (2026-12-16)
+
+Files per zone, in `<zone>/grass/` next to `bgplate`. Read offline; feet are within 0.05-0.1 m of the terrain (s1f1).
+- `grass_zone_data.gzd`: picture names (32 bytes each, from 0x10; `<name>.tex` in the same folder), then from 0x7C the bush
+  models (.mdl path, 256 bytes each).
+- `XXX_YYY_ZZZ_h|m|l.ggd`: a 32 m cell. The three add up (density steps, no plant is in two). Origin = 3 floats at 0x44.
+  From 0x60 patches: "dgs", box (6 floats, from +4), 36 counts (u16, from +28), then at +100 the plants, 26 bytes each, sorted by slot.
+- Plant: position (3 halves, from the origin, the foot), quaternion (4 halves), two sizes (halves), ..., byte 22 = kind.
+- Slots 0-2 = cards: slot = picture, kind = column of 8. First size = height, second = width (inferred from the pictures'
+  proportions, not checked in game). Slots 3 and up = bushes: kind = model, first size = scale.
+- Bytes 23-25 look like the place in `-grass_color.tex` for a tint; not understood, not used.
+- Up to 3 million cards per zone. The Dawntrail zones tried had none of these files.
+
 ## Scenery surfaces (2026-12-16)
 
 From `bg.shpk`'s G-buffer shaders; checked with "core view 8" / "view 9" (our copy seen from the camera, with numbers).

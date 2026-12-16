@@ -14,6 +14,9 @@ public class CoreSettings
     /// <summary>Real hair strands instead of the game's hair ribbons (test, docs/renderer-plan.md "Strand hair").</summary>
     public bool StrandHair = true;
 
+    /// <summary>Grass in our 3D copy: its shadows, reflections and bounced light.</summary>
+    public bool Grass = true;
+
     // Debug tools, not saved.
     /// <summary>0 = the picture, 1 = before the clean-up, 2 = surface colours, 3 = directions, 4 = hair-edge layer, 5 = light only, 6 = hair strand direction, 7 = the character in our copy's colours.</summary>
     [NonSerialized] public int View;

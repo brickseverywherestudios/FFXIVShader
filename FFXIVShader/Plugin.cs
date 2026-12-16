@@ -170,6 +170,7 @@ public sealed class Plugin : IDalamudPlugin
         CharacterDump.OnFrameworkUpdate();
         SkyDump.OnFrameworkUpdate();
         Scene.OnFrameworkUpdate(ClientState.TerritoryType, Configuration.MasterEnabled);
+        Scene.Capture.Grass = Configuration.Core.Grass;
         Scene.Capture.OnFrameworkUpdate();
         Tests.OnFrameworkUpdate();
     }
