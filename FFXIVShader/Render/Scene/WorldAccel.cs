@@ -21,7 +21,7 @@ namespace FFXIVShader.Render;
 /// DX12 data for a captured world: acceleration structures plus everything a ray hit needs to shade.
 ///
 /// Shared GPU buffers ("pools"), uploaded once into fast GPU memory:
-///   Positions (float3) / Uvs (float2) / Indices (uint): every model's data concatenated;
+///   Positions (float3) / Uvs (float4: uv + octahedral smooth normal) / Indices (uint): every model's data concatenated;
 ///   Geoms: one entry per mesh = (first index in Indices, first vertex, material);
 ///   Materials: (texture offset in TexturePool, width, height, cut-out threshold);
 ///   TexturePool: every diffuse texture's small BGRA8 mip, back to back (sampled by hand in shaders).
@@ -85,7 +85,7 @@ public sealed unsafe class WorldAccel : IDisposable
             foreach (var part in g.Parts)
                 geoms.Add(new GeomGpu { IndexOffset = (uint)indices.Count + part.IndexStart, VertexOffset = (uint)(positions.Count / 3), Material = part.Material });
             positions.AddRange(g.Positions);
-            uvs.AddRange(g.Uvs.Length == g.Positions.Length / 3 * 2 ? g.Uvs : new float[g.Positions.Length / 3 * 2]);
+            uvs.AddRange(g.Uvs.Length == g.Positions.Length / 3 * 4 ? g.Uvs : NoUvs(g.Positions.Length / 3));
             indices.AddRange(g.Indices);
         }
 
@@ -310,5 +310,13 @@ public sealed unsafe class WorldAccel : IDisposable
         var t = Tlas;
         D3DUtil.Release(ref t);
         Tlas = null;
+    }
+
+    /// <summary>Per-vertex data for a model without it: uv 0 and the "no normal" marker.</summary>
+    private static float[] NoUvs(int vertices)
+    {
+        var a = new float[vertices * 4];
+        for (var v = 0; v < vertices; v++) { a[v * 4 + 2] = 2; a[v * 4 + 3] = 2; }
+        return a;
     }
 }

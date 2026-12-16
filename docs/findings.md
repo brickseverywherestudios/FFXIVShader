@@ -241,7 +241,10 @@ skipped, and nameplates/chat/windows drew cleanly on top. This confirms:
   it"). Verified with a dump + screenshot showing both: our disk (0x4F0) fitted the camera's field of view
   (P22 = 2.27, disk within 8 px), then 0x690 projected to (917, 564) with the game's crescent moon at
   about (890, 580). Followed at 0x6A0 by a bright colour (4.7, 3.0, 3.1), probably the disk/light colour.
-- Daytime (sun) not yet verified for 0x4F0.
+- **Correction (2026-12-15, evening):** 0x690 is the unit vector **towards the SUN**, also at night, when it points
+  below the horizon. The moon is drawn exactly opposite, which is why "negate it" was right for the moon dumps. At
+  13:00 the un-negated vector matched the sun on screen (dot 1.000). Negating it by day had put the sun under the
+  ground: our sky, sunlit clouds and god rays never worked in daylight. 0x4F0 by day: 6 degrees from the sun.
 
 ## Full relight: where the game's lighting can be replaced (2026-12-15)
 
@@ -277,3 +280,128 @@ already carries the bounce).
 - Atmosphere: `RealAir` haze uses the physical sky's horizon radiance in the view direction (day) and a
   ~10x thinner default density; the volumetric effect's old sun/shade tint is forced off while the full
   relight runs (it was stacking a warm tint on top), and its bloom is off while the cinematic camera blooms.
+
+## Weather (2026-12-15)
+
+- `EnvManager.ActiveWeather` (+0x27; +0x25 and +0x26 held the same value in every dump) is a row of the Weather
+  sheet. 210 rows, and names repeat ("Fair Skies" has over a dozen ids), so match by English name.
+- **Weatherman doesn't change it.** It patches the game's drawing code: `movzx edx, byte [rax+26h]` (0F B6 50 26)
+  becomes `mov dl, WEATHER; nop; nop` (B2 xx 90 90), at +0x55 in the function found by
+  `48 89 5C 24 ?? 57 48 83 EC 30 80 B9 ?? ?? ?? ?? ?? 49 8B F8 0F 29 74 24 ?? 48 8B D9 0F 28 F1`. We read that spot
+  (never write it). Its IPC `GetDisplayedWeather` exists in its source but not in release 2.5.0.6.
+- `EnvManager.EnvState` (+0x58) is what the game really draws with, and follows Weatherman. **Rain starts at
+  EnvState + 0x170** (0.6 in Rain, 0 in Clear, Clouds and Fog). ClientStructs' `EnvState.Rain` (+0x12C) is out of
+  date: 0 in heavy rain, so "ground gets wet when it rains" never worked before this.
+- EnvState + 0x08 looks like the sky texture id: 273 in Clear, 3 in Rain, Clouds and Fog (inferred).
+- Rain and snow are already in the HDR scene when our sky is drawn; replacing the sky erases them. The composite
+  lifts them out (brighter than their neighbours on the row) and adds them back.
+- Around 18:00 the game draws no sun cascades (0 of 5 seen in the status line).
+
+## Sky model (2026-12-15)
+
+Evenly spaced samples along the view ray gave a yellow-green horizon at noon: the first sample was ~40 km out, past
+where blue light is scattered. Samples spaced with the square of the distance (24 of them) match a 200-sample
+reference in an offline simulation.
+
+## The G-buffer, decoded from the game's own shaders (2026-12-15, Phase 0)
+
+Method: the shader packages (`shader/sm5/shpk/*.shpk`, read with Lumina) hold plain DXBC. Every blob was cut out
+at its `DXBC` header and disassembled with `D3DDisassemble`; the reflection data even keeps the names. The writers
+are `skin`, `hair`, `character`, `bg` (5 outputs = the 5 targets of passes #10-14); the reader is
+`directionallighting`. Checked in game with the material view (Diagnostics tab).
+
+| Target | Channels | Notes |
+|---|---|---|
+| `gBuffers[0]` B8G8R8A8 | rgb = world normal WITH the normal map, `n * 0.5 + 0.5`; a = material type / 255 | the game's lighting uses this normal |
+| `gBuffers[1]` B8G8R8A8 | r = occlusion-like (specular mask x vertex colour); g = **roughness**; b = **metal**; a = varies (vertex data) | on skin and hair, b is NOT metal (0.6 on skin, 0.2 on hair): the lighting ignores it for any type with subsurface, back-scatter or fur |
+| `gBuffers[2]` B8G8R8A8 | rgb = **sqrt(surface colour)** (gamma 2.0, not sRGB); a = instance alpha | decode with `c * c` |
+| `gBuffers[3]` RGBA16F | characters: xy = screen motion, zw = 0; scenery: x = 65504 ("static"), z, w = other | it is a velocity buffer. "Black = character" was a coincidence of a still character |
+| `gBuffers[4]` B8G8R8A8 | rgb = world normal WITHOUT the normal map (smooth); a = a per-instance value | |
+
+**Material type** (`gBuffers[0].a * 255`) indexes `g_ShaderTypeParameter`, a table of shading models (LightingType,
+SubSurfaceProfileID, SubSurfaceWidth, BackScatterPower, Sheen*, HairSpecularShift, FurLength, ...). Characters write
+32 + a material constant, scenery 128 + a constant. Measured in game:
+
+| Type | What |
+|---|---|
+| 32 | metallic accessory (flower ornament) |
+| 33 | skin (face, arms, legs) |
+| 35 | hair |
+| 44 | cloth gear (this outfit) |
+| 128 | ground, wood, rock, buildings, water (most scenery) |
+| 224 | grass |
+| 255 | sky |
+
+So "is this a character" = type 32..127. The plugin uses that now (`RtScene.DistanceHlsl`).
+
+## The see-through layer (2026-12-15)
+
+From `frame-20261214-233248.txt` (the "reads" line under a pass = what that pass read):
+- #39-40: `semitransparentGBuffers[0,1,2,4]` filled, with their own depth `UnkE8`.
+- #43-49: `UnkC0` = the sun-shadow mask for this layer (reads the cascade atlas `Unk128`, like `Unk48` for the opaque one).
+- #52-56: lit into `SemitransparentLightDiffuse` / `SemitransparentLightSpecular` (reads `UnkC0`, `Unk250`).
+- #57: the opaque composite into `Unk68`; #67: this layer composited over it (reads the two light textures and
+  `semitransparentGBuffers[0]`).
+
+In game it holds the soft edges of hair and the tail fur (and leaf cards). To relight it: write our shadows into
+`UnkC0` before #52, relight `SemitransparentLightDiffuse` before #57 (the switch to `Unk68`).
+
+## Twilight (2026-12-15)
+
+At 18:00 (Weatherman, which steps in whole hours) the game draws no sun cascades at all, for as long as the time is
+held. EnvManager + 0x4F0 and + 0x690 stay valid (sun at 0 degrees, shadow light at 35 degrees). The plugin now takes
+the sun from those (`SunState`) and only the light shafts need the cascades.
+
+## Sky calibration needs sky on screen (2026-12-15, Phase 1)
+
+Our sky's brightness is matched to the game's from sky pixels at fixed screen spots (`VolumetricEffect` CalibHlsl).
+With no sky in view since the calibration texture was created (e.g. reloading the plugin while looking at a pier
+under trees) it stays at zero, and everything scaled by it goes black: the path tracer's sky map and sun light. The
+calibration is now read back and remembered in the settings (`LastSkyColour`, `LastSkyToGame`) and seeds a new one.
+
+Debugging note: a DX11 readback of our own textures that returned zeros looked like "copies from our textures don't
+work" but they do; the textures really were zero. Reading values on the DX12 side (a small UAV buffer copied to a
+READBACK heap, `PathTracerEffect` pixel probe) settled it.
+
+## What `gBuffers[1].b` is NOT (2026-12-15, Phase 1)
+
+Treating it as metalness and removing diffuse light by `(1 - b)` made sunlit wood lose all its sunlight. The game's
+lighting only uses it in `F0 = lerp(0.04, colour, b)`, i.e. to tint the shine; no diffuse reduction is visible.
+
+## Cloud shadows in the light (2026-12-15, Phase 2 part 1)
+
+Owner's desert test (Heat Waves, ~17:00): hard, stair-stepped dark patches on the dunes. World check grey (our copy
+matched) and they stayed with ray-traced shadows off: they were the new cloud shadow map, applied at full strength
+(dense clouds block the sun completely) and sampled from a coarse 256x256 / 8 km grid. Now 512x512, four soft taps,
+and the weather look's cloud-shadow strength (0.15-0.45) as before.
+
+## Where glow lives (2026-12-15, Phase 2 part 2)
+
+From `bg.shpk`: a scenery material with an emissive colour (material constant, times the per-instance
+`m_EmissiveColor` / `m_EmissivePower` of `g_InstancingData`) writes **its glow colour into `gBuffers[4]` instead of
+the smooth normal**: rgb = sqrt(glow), a = max(material constant, 1/128) > 0. Scenery without glow writes a = 0
+there. So on scenery (type 128..254), `gBuffers[4].a > 0` marks glowing pixels; their "smooth normal" is not a normal.
+The game's lamp shaders (`pointlighting`, `spotlighting`, `planelighting`, `linelighting`) have shadow maps of their
+own (`g_SamplerOmniShadowStatic/Dynamic`) and a falloff lookup texture (`g_SamplerAttenuation`). Decoded from `pointlighting`: light = `saturate(AttTex(d^2 * att.z) * att.w / d)` (discarded
+beyond `d^2 * att.z > 1`, so att.z = 1/range^2) x shadow x N.L x `m_DiffuseColor` x a light cube texture squared
+(`g_SamplerLight`, a "cookie"). We don't know att.w or the curve, and our `(1 - d / range) ^ power` came out far too
+bright indoors (owner, 2026-12-15). So we no longer compute lamp brightness for the visible surface: the relight
+keeps the game's measured lamp light and multiplies it by our ray-traced lamp visibility. Our formula is still used for
+lamp light in bounces and for lamp highlights, scaled by a measured match: the relight calibration's 6th texel is
+(the game's lamp light) / (our formula's, shadowed) over the screen, read back every ~20 frames (`GiEffect.LampScale`).
+Measured at a torch-lit camp at night: about x0.12, i.e. our formula was ~8x too bright. Indoors it measured x0.02-0.06:
+the game's lamp light falls off so differently from our formula that a 4-term fit (ambient, up, sun, our lamps) put
+it all into the ambient. Indoors the game's ambient is its stand-in for lamp light bounced around the room, so the
+relight keeps it under roofs (`gameAmbient x (1 - smoothstep(0.05, 0.5, open sky))`, "Indoor fill") as a floor
+under our sky + bounce. With it the room matched the game's look (owner preferred the warm look; 2026-12-15).
+Open problem: our lamp formula (shape, not just scale) for bounced lamp light. The game's sun pass also reads
+`g_CloudShadowSampler` (the game has cloud shadows of its own) and `g_SamplerCaustics`.
+
+## Other characters' shadows (2026-12-15)
+
+Only your own character is in our 3D copy. The game's own sun-shadow mask (copied by `RtShadowEffect` before ours
+replaces it: `GameMask`) contains every character's shadow. Testing sun rays against upright cylinders around other
+characters, along `SunState.ToLight` (from EnvManager + 0x4F0), put the test on the OPPOSITE side of each character from
+the game's shadow (Limsa, ~11:00), so either that vector's sideways part has the other sign or the game casts character
+shadows differently; not resolved. What works: within 2 m of another character's feet the path tracer multiplies its
+sun by the game's mask.

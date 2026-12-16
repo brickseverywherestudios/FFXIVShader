@@ -1,4 +1,4 @@
-// Shared declarations for the ray-traced reflection passes (Reflect*.hlsl). Layout: Render/ReflectionEffect.cs.
+// Shared declarations for the ray-traced reflection passes (Reflect*.hlsl). Layout: Render/Effects/ReflectionEffect.cs.
 
 #define RS "CBV(b0), SRV(t0), DescriptorTable(SRV(t1, numDescriptors=4), UAV(u0), SRV(t12), SRV(t16), UAV(u2, numDescriptors=6)), " \
            "SRV(t5), SRV(t6), SRV(t7), SRV(t8), SRV(t9), SRV(t10), SRV(t11), UAV(u1), " \
@@ -35,7 +35,7 @@ Texture2D<float> GameDistance : register(t1);   // distance from the camera alon
 Texture2D<float4> Normals : register(t2);       // gBuffers[4]: world-space normal * 0.5 + 0.5
 Texture2D<float4> Scene : register(t3);         // the game's HDR scene colour (before bloom)
 Texture2D<float4> SunInfo : register(t4);       // 1x1: xyz = direction to the sun (world), w = 1 if known
-Texture2D<float4> Albedo : register(t12);       // gBuffers[2]: surface colour (sRGB-encoded)
+Texture2D<float4> Albedo : register(t12);       // gBuffers[2]: surface colour, stored as its square root
 StructuredBuffer<GpuLight> Lights : register(t11);
 Texture2D<float4> MaterialParams : register(t16); // gBuffers[1]: per-material parameters (roughness in one channel)
 RWTexture2D<float4> Output : register(u0);      // final (shared with DX11): rgb, a = blend weight

@@ -16,44 +16,22 @@
 - `docs/findings.md` is the reverse-engineering log: render targets, the pass order, the sun and shadow
   data, character models, the relight. Read it first.
 
-## Architecture as built
-- **Hooks:** `PassRecorder` hooks `ImmediateContext.DoSetTargetCommand` and `SwapChain.Present`. Effects run
-  in `Plugin.cs`, in order, inside the set-target callback, right before the game switches targets.
-- **Bridge:** `Dx12Bridge` runs a DX12 device on the same adapter, with shared textures (RGBA16F/R32F work;
-  RGBA32F doesn't open in DX11) and a shared fence.
-- **Scene copy:** `WorldCapture`/`WorldAccel` build a BLAS/TLAS of the static world (bg models and terrain,
-  about 860k triangles, diffuse textures and a few material constants). `CharacterScene` adds the local
-  player only, CPU-skinned every frame, with the racial deform from `human.pbd`. Other players, NPCs, grass,
-  VFX and animated objects are NOT in the copy.
-- **Camera:** `RenderInfo.GetRenderCamera()` returns a snapshot copied at the start of the game update. The
-  live camera is one frame ahead of the depth buffer and caused dark flicker while turning.
-- **Effects** (each has a Settings class and a section in `Windows/DebugWindow.cs`):
-  - `RtShadowEffect`: ray-traced sun shadows written into the game's sun mask (`Unk48`) before lighting.
-  - `GiEffect`: one-bounce GI (DX12) plus the **full relight**. At the first switch to `UnkE0` after
-    lighting, it splits the game's `LightDiffuse` into ambient, sun and lamps by a per-frame regression,
-    throws away the game's ambient and sun, and relights with our sun (sun:sky ratio), last frame's GI
-    (re-projected) and the game's lamps. A GGX sun specular ("shine") is added into `LightSpecular`.
-  - `ReflectionEffect`: ray-traced mirror and glossy reflections, water detection, rain wetness.
-  - `VolumetricEffect`: physical sky, Nubis-style volumetric clouds, god rays, "real air" aerial
-    perspective. It also contains OLD effects that are now auto-disabled while the relight or the cinematic
-    camera runs: a sun/shade tint and its own bloom.
-  - `AoEffect`: an OLD screen-space AO, auto-disabled while the relight runs.
-  - `ToneMapEffect` + `CinematicPost`: grade mode, our own curve, or the "cinematic camera" (Mode 2: the
-    game's own tone curve, which looked best side by side, plus DOF focused on the player, grain, lens
-    fringing, vignette and grading; an option switches to our own curve, auto exposure and bloom).
+## Architecture
+See [architecture.md](architecture.md): the frame in order, every part, what it replaces, and known gaps.
 
-## State at handoff
-- **Verified in game by eye** (Claude used computer use to look at the game):
-  - The relight beats the game's lighting at dusk.
-  - Midday looks bright and good **with volumetric clouds off**.
-  - Our own film curve looked washed out next to the game's, which is why the cinematic mode now
-    defaults to the game's curve.
-- **Main known bug:** cloud coverage is a fixed setting (0.42) that ignores the game's weather, so clear
-  days become overcast and dim. Planned fix: drive coverage from `EnvManager.ActiveWeather` (offset 39,
-  byte; weather sheet ids 1 Clear, 2 Fair, 3 Clouds, 4 Fog, 7 Rain, 8 Showers, 10 Thunderstorms, 15 Snow,
-  ...), eased over a few seconds. Not started.
-- **Built but not yet seen in game:** the cinematic camera on the game's curve, the cinematic preset,
-  player focus for DOF, and the PassRecorder shutdown fix (it is loaded, but no unload has happened since).
+## State (2026-12-15, evening; restructure and weather clouds not yet committed)
+- **Done and seen in game:** files sorted into `Render/Core`, `Scene`, `Effects`, `Diagnostics`; old effects removed;
+  clouds follow the weather (Clear, Fair, Clouds, Fog, Rain, Showers and Snow checked by eye around midday); sun direction
+  fixed, which switched on our sky, sunlit clouds and god rays by day for the first time; rain wetness works;
+  noon horizon colour fixed; plugin reloads without crashing (nine in a row).
+- **Built, not seen in game:** Thunderstorms, dust storms, the manual cloud sliders, god rays judged on their own.
+- **Phase 0 of the path-tracing plan: done and checked in game** (same evening, also not committed): G-buffer
+  decoded, material view, one sun source (18:00 held for 2.5 minutes without falling back), shared DX12 inputs,
+  character test by material type, the relight uses the bumpy normals.
+- **Phase 1: done and checked in game** (not committed): path-traced lighting while the camera is still, at noon
+  and 17:00 on the pier. Debug views in its section; the pixel probe shows the numbers.
+- **Phase 2 part 1 (one sun): built, owner testing** (not committed). See path-tracing-plan.md, Phase 2.
+- **Known gaps:** listed at the end of architecture.md.
 
 ## Lessons
 1. **Never tune blind.** Use computer use: request access to "FINAL FANTASY XIV Online" **and**
@@ -64,16 +42,22 @@
    orange. Before adding an effect, check what else already touches the same thing.
 3. Characters, NPCs, grass and VFX exist only in the game's G-buffer, not in our scene copy.
 
-## Suggested next steps (agreed direction)
-1. **Fresh review and restructure:** audit the code, delete or retire the legacy effects
-   (`AoEffect`, the old relight and bloom in `VolumetricEffect`, test effects), and write
-   `docs/architecture.md` (what each effect does, where it hooks, what it replaces).
-2. Clouds follow the game's weather (above).
-3. **Path-tracing phase:** keep the game's G-buffer for primary visibility (it has all content and
-   materials) and replace the game's whole lighting composite with a real multi-bounce path tracer
-   (ReSTIR-style) plus a proper denoiser. Do not drop the G-buffer for our own primary rays: NPCs, grass and
-   VFX would vanish. A full RTX-Remix-style draw-call capture is the only way to own primary visibility,
-   and it is a very large project.
-4. Material work the owner asked for: skin subsurface scattering (the G-buffer has a skin flag), hair
-   anisotropic highlights (hair physics comes from the game's bones, already read), water surface,
-   refraction, raindrops and ripples, lens rain.
+4. **A value checked in one situation is not checked.** The sun direction was verified only against the moon, and was
+   backwards all day. Check at noon, sunset and night, and in more than one weather.
+5. **A slider that does nothing is a clue.** "Our sky" and "Sunlight on clouds" had no effect; both traced back to the
+   sun being underground.
+6. Camera by computer use: hold the arrow keys (0.2 to 0.5 s). Mouse drags jump to the limit. Click the chat box before
+   typing `/fxshader`. A solid dark grey screenshot is a capture glitch: take another.
+7. Check DX11 shaders offline before reloading the game: compile the `*Hlsl` constants of the built DLL with
+   `D3DCompile` (target ps_5_0, `D3DUtil`'s vertex shader text in front). They otherwise fail only in game.
+
+8. To learn what the game does with a texture, read its shaders: extract `shader/sm5/shpk/*.shpk` with Lumina, cut
+   out the `DXBC` blobs and run `D3DDisassemble`. The names of constants and textures are kept.
+10. **Read numbers on the GPU side before theorising.** Phase 1 lost an hour to a wrong theory; a pixel probe on the
+    DX12 side found the real cause (an unmeasured sky calibration) in one go.
+9. Weatherman's time slider moves in whole hours, at about 4.7 px per hour (00:00 at x = 111 of 1456). Click it; never
+   type: keys go to the game (hotbar).
+
+## Next steps
+[path-tracing-plan.md](path-tracing-plan.md): Phase 2 part 2 (lamps and glow), after the owner's test of part 1. The
+owner tests in game from a checklist after each build (memory: owner-tests-in-game).

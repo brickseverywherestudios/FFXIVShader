@@ -1,25 +1,13 @@
 # FFXIV Shader
 
-A Dalamud plugin that injects custom shader passes into FFXIV's own DX11 frame: before the
-native UI, and ideally before the game's tonemapping. It does not post-process the final image
-the way ReShade does.
+A Dalamud plugin that replaces parts of FFXIV's own rendering while the frame is being drawn: ray-traced sun
+shadows, bounce light and reflections (DX12, next to the game's DX11), a physical sky with volumetric clouds that
+follow the game's weather, and a cinematic camera. Everything runs before the game's UI, so menus stay untouched.
+Built for screenshots; needs a graphics card with ray tracing. Experimental.
 
-## Status: Milestone 1 done (hook layer proven in game)
-
-Everything below is diagnostic, plus one opt-in test effect (snow on upward-facing surfaces,
-drawn before the UI; off by default, in the **Effects** tab). Findings: [docs/findings.md](docs/findings.md).
-
-The reconnaissance tools:
-
-- **Render targets**: every texture the game's `RenderTargetManager` owns, with size, game format,
-  real DXGI format and bind flags (G-buffers, depth, `ToneAdjustSource`, back buffer, ...).
-- **Camera**: view and projection matrices, near/far planes, plus a depth probe that answers
-  "is depth reversed?".
-- **Pass list**: hooks `ImmediateContext.DoSetTargetCommand`, `DoClearCommand` and `SwapChain.Present`
-  (addresses come from FFXIVClientStructs, not hand-made signatures) and records one frame's
-  ordered list of render-target switches. That list shows where the 3D scene ends, where
-  tonemapping happens and where the UI starts, which is where we will inject.
-- **Debug IPC**: `FFXIVShader.GetReport` (returns the text report) and `FFXIVShader.CaptureFrame`.
+- [How it works](docs/architecture.md)
+- [What's next: the path tracer](docs/path-tracing-plan.md)
+- [What we learned about the game's renderer](docs/findings.md)
 
 ## Install from the plugin repository link (no build needed)
 
@@ -52,6 +40,6 @@ one (for example `0.0.2`) and run it. It builds the plugin, creates a GitHub Rel
 - The **Texture viewer** tab shows any of the game's render targets live (end-of-frame contents),
   converted through a small shader: single channels, brightness scaling for HDR, depth as distance
   (reversed-Z), or signed values (for normals). It is also our first D3D11 pass in the game, run
-  inside a full state save/restore ([StateBlock.cs](FFXIVShader/Render/StateBlock.cs)).
+  inside a full state save/restore ([StateBlock.cs](FFXIVShader/Render/Core/StateBlock.cs)).
 
 Turn DLSS/FSR off (Graphics Settings > dynamic resolution and upscaling) while doing reconnaissance.

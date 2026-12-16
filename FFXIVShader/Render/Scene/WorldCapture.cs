@@ -25,7 +25,7 @@ public sealed unsafe class WorldCapture
     {
         public string Path = "";
         public float[] Positions = Array.Empty<float>(); // xyz per vertex, model space
-        public float[] Uvs = Array.Empty<float>();       // uv per vertex (first UV set)
+        public float[] Uvs = Array.Empty<float>();       // per vertex: u, v (first UV set), smooth normal (octahedral x, y)
         public uint[] Indices = Array.Empty<uint>();     // model-local vertex indices
         public List<Part> Parts = new();                 // one per mesh: its index range and material
         public Vector3 Min, Max;
@@ -209,7 +209,9 @@ public sealed unsafe class WorldCapture
                     var p = v.Position ?? Vector4.Zero;
                     positions.Add(p.X); positions.Add(p.Y); positions.Add(p.Z);
                     var uv = v.UV ?? Vector4.Zero;
-                    uvs.Add(uv.X); uvs.Add(uv.Y);
+                    var nrm = v.Normal ?? Vector3.Zero;
+                    var oct = Octahedral(new Vector3(nrm.X, nrm.Y, nrm.Z));
+                    uvs.Add(uv.X); uvs.Add(uv.Y); uvs.Add(oct.X); uvs.Add(oct.Y);
                     var p3 = new Vector3(p.X, p.Y, p.Z);
                     min = Vector3.Min(min, p3);
                     max = Vector3.Max(max, p3);
@@ -272,6 +274,18 @@ public sealed unsafe class WorldCapture
         }
         result.MaterialIndex[material.MaterialPath] = index;
         return index;
+    }
+
+    /// <summary>A unit direction as two numbers (octahedral mapping; decoded by OctDecode in RtCommon.hlsli).
+    /// A zero vector (no normal in the model) gives (2, 2), which is never produced by a real normal: the shader then uses the triangle's
+    /// own normal.</summary>
+    private static Vector2 Octahedral(Vector3 n)
+    {
+        var l = MathF.Abs(n.X) + MathF.Abs(n.Y) + MathF.Abs(n.Z);
+        if (l < 1e-6f) return new Vector2(2, 2);                       // marker: no normal
+        n /= l;
+        if (n.Z >= 0) return new Vector2(n.X, n.Y);
+        return new Vector2((1 - MathF.Abs(n.Y)) * MathF.Sign(n.X == 0 ? 1 : n.X), (1 - MathF.Abs(n.X)) * MathF.Sign(n.Y == 0 ? 1 : n.Y));
     }
 
     private static int LoadTexture(Lumina.GameData data, string path, Result result)

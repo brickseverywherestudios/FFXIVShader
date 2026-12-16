@@ -22,7 +22,7 @@ using RenderTargetManager = FFXIVClientStructs.FFXIV.Client.Graphics.Render.Rend
 namespace FFXIVShader.Render;
 
 /// <summary>
-/// Effect #6: ray-traced sun shadows. The game builds a screen-space sun shadow mask (Unk48) from its
+/// ray-traced sun shadows. The game builds a screen-space sun shadow mask (Unk48) from its
 /// shadow cascades and its lighting pass then reads it. At the moment lighting starts (switch to
 /// LightDiffuse) the mask is complete and not yet read: we trace our own shadows and write them into it,
 /// so the game's own lighting (diffuse and specular) uses them. Per frame:
@@ -30,7 +30,8 @@ namespace FFXIVShader.Render;
 ///  2. DX12 (RtShadow*.hlsl): one ray per pixel towards a random point on the sun's disk -> temporal
 ///     accumulation -> edge-aware blur -> combine with the game's mask where needed; signal.
 ///  3. DX11: wait, write the result into Unk48.
-/// The sun direction is the game's shadow light (EnvManager + 0x4F0), so lighting and shadows agree.
+/// The sun is where it is drawn (<see cref="SunState.ToVisibleBody"/>; the moon at night), the same as every other
+/// effect, not the game's raised shadow light (decided 2026-12-15: low evening sun, long shadows).
 /// </summary>
 [SupportedOSPlatform("windows10.0.19043")]
 public sealed unsafe class RtShadowEffect : IDisposable
@@ -38,14 +39,15 @@ public sealed unsafe class RtShadowEffect : IDisposable
     public RtShadowSettings Settings;
     public string Status { get; private set; } = "Off.";
 
-    private readonly RayTestEffect rt;
-    private readonly FullscreenPass distancePass, maskCopyPass, applyPass;
+    private readonly RtScene rt;
+    private readonly FullscreenPass maskCopyPass, applyPass;
     private ID3D12RootSignature* rootSignature;
     private ID3D12PipelineState* tracePipeline, temporalPipeline, filterPipeline;
     private ID3D12DescriptorHeap* heap;
     private ID3D12Resource* paramsRing;
     private byte* paramsMapped;
-    private Dx12Bridge.SharedTexture? distanceTex, normalsTex, maskTex, outputTex;
+    private Dx12Bridge.SharedTexture? maskTex, outputTex;
+    private int inputsGeneration;
     private readonly nint[] internalTex = new nint[5]; // raw, historyA, historyB, filterA, filterB
     private uint texWidth, texHeight;
     private bool broken, done, captureAsked, historyValid;
@@ -70,19 +72,15 @@ public sealed unsafe class RtShadowEffect : IDisposable
         public float Strength, Samples; public Vector2 Pad;
     }
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct DistanceParams { public float P11, P22, Near, Pad; }
-
     private const string CopyHlsl = @"
 Texture2D<float4> Src : register(t0);
 SamplerState LinearSamp : register(s1);
 float4 PSMain(VsOut i) : SV_Target { return Src.SampleLevel(LinearSamp, i.uv, 0).rrrr; }";
 
-    public RtShadowEffect(RtShadowSettings settings, RayTestEffect rt)
+    public RtShadowEffect(RtShadowSettings settings, RtScene rt)
     {
         Settings = settings;
         this.rt = rt;
-        distancePass = new FullscreenPass("RT shadow distance", ReflectionEffect.DistanceHlsl, sizeof(DistanceParams), FullscreenPass.WriteAll());
         maskCopyPass = new FullscreenPass("RT shadow mask copy", CopyHlsl, 16, FullscreenPass.WriteAll());
         applyPass = new FullscreenPass("RT shadow apply", CopyHlsl, 16, FullscreenPass.WriteAll());
     }
@@ -103,20 +101,18 @@ float4 PSMain(VsOut i) : SV_Target { return Src.SampleLevel(LinearSamp, i.uv, 0)
         }
     }
 
+    /// <summary>This frame's copy of the game's own sun-shadow mask (.r, 1 = lit), taken before ours replaces it.
+    /// The path tracer uses it for the shadows of characters that aren't in our 3D copy.</summary>
+    public Dx12Bridge.SharedTexture? GameMask => GameMaskFresh ? maskTex : null;
+    public bool GameMaskFresh { get; private set; }
+    /// <summary>Set by the plugin.</summary>
+    public PathTracerEffect? PathTraced;
+
     public void OnPresent()
     {
         done = false;
+        GameMaskFresh = false;
         if (!Settings.Enabled && !broken) { Status = "Off."; historyValid = false; }
-    }
-
-    /// <summary>Direction towards the game's shadow light (EnvManager + 0x4F0 holds the direction light travels).</summary>
-    private static Vector3? ShadowLight()
-    {
-        var env = FFXIVClientStructs.FFXIV.Client.Graphics.Environment.EnvManager.Instance();
-        if (env == null) return null;
-        var v = -*(Vector3*)((byte*)env + 0x4F0);
-        var len = v.Length();
-        return float.IsFinite(len) && MathF.Abs(len - 1) < 0.05f ? v / len : null;
     }
 
     private void Run(RenderTargetManager* rtm)
@@ -132,21 +128,19 @@ float4 PSMain(VsOut i) : SV_Target { return Src.SampleLevel(LinearSamp, i.uv, 0)
             Status = "Waiting for the world capture: " + rt.Capture.Status;
             return;
         }
-        if (ShadowLight() is not { } sun) { Status = "No sun direction this frame."; return; }
+        if (!SunState.Valid) { Status = "No sun direction this frame."; return; }
+        var sun = SunState.ToVisibleBody;
         if (sun.Y < -0.05f) { Status = "Sun below the horizon: using the game's shadows."; return; }
 
         var cam = RenderInfo.GetRenderCamera();
         var depth = rtm->DepthStencil;
         var mask = RenderInfo.TextureAt(rtm, Unk48Offset);
-        var normals = rtm->GBuffers[4].Value;
-        var materialData = rtm->GBuffers[3].Value;
-        if (cam == null || depth == null || mask == null || normals == null || materialData == null ||
-            mask->D3D11Texture2D == null || normals->D3D11Texture2D == null) { Status = "Skipped: a required texture is missing."; return; }
+        var fi = rt.GetFrameInputs(rtm);
+        if (cam == null || depth == null || mask == null || fi == null || mask->D3D11Texture2D == null)
+        { Status = "Skipped: a required texture is missing."; return; }
         var w = depth->ActualWidth;
         var h = depth->ActualHeight;
-        D3D11_TEXTURE2D_DESC nd;
-        ((ID3D11Texture2D*)normals->D3D11Texture2D)->GetDesc(&nd);
-        EnsureTextures(bridge, w, h, nd.Format);
+        EnsureTextures(bridge, w, h, fi);
 
         var v = (Matrix4x4)cam->ViewMatrix;
         v.M14 = 0; v.M24 = 0; v.M34 = 0; v.M44 = 1;
@@ -158,15 +152,17 @@ float4 PSMain(VsOut i) : SV_Target { return Src.SampleLevel(LinearSamp, i.uv, 0)
         var valid = historyValid && historyWorld == world && Vector3.Distance(camPos, prevCamPos) < 10f;
 
         // 1. DX11 inputs.
-        var dp = new DistanceParams { P11 = cam->ProjectionMatrix.M11, P22 = cam->ProjectionMatrix.M22, Near = cam->NearPlane };
-        Span<nint> distIn = stackalloc nint[] { FullscreenPass.Srv(depth), FullscreenPass.Srv(materialData) };
-        if (!distancePass.Draw(distanceTex!.View11, distIn, &dp)) { Status = "Distance pass: " + distancePass.Error; return; }
         var unused = Vector4.Zero;
         Span<nint> maskIn = stackalloc nint[] { FullscreenPass.Srv(mask) };
         if (!maskCopyPass.Draw(maskTex!.View11, maskIn, &unused)) { Status = "Mask copy: " + maskCopyPass.Error; return; }
-        D3DUtil.GetGameDevice(out var ctx, out var dev);
-        try { ctx->CopyResource((ID3D11Resource*)normalsTex!.View11.Texture, (ID3D11Resource*)normals->D3D11Texture2D); }
-        finally { ctx->Release(); dev->Release(); }
+        GameMaskFresh = true;
+        if (PathTraced?.LightsThePicture == true)
+        {
+            // The path tracer traces the sun's shadows itself: skip ours (the game's mask stays for its lighting).
+            historyValid = false;
+            Status = "Skipped: the path tracer casts the sun's shadows.";
+            return;
+        }
         var ready = bridge.SignalFromDx11();
 
         // 2. DX12: trace, accumulate, filter.
@@ -288,16 +284,15 @@ float4 PSMain(VsOut i) : SV_Target { return Src.SampleLevel(LinearSamp, i.uv, 0)
         }
     }
 
-    private void EnsureTextures(Dx12Bridge bridge, uint w, uint h, DXGI_FORMAT normalsFormat)
+    private void EnsureTextures(Dx12Bridge bridge, uint w, uint h, RtScene.FrameInputs fi)
     {
-        if (outputTex != null && texWidth == w && texHeight == h && normalsTex!.Format == normalsFormat) return;
+        if (outputTex != null && texWidth == w && texHeight == h && inputsGeneration == fi.Generation) return;
         bridge.WaitIdle();
         ReleaseTextures();
         historyValid = false;
         texWidth = w;
         texHeight = h;
-        distanceTex = bridge.CreateSharedTexture(w, h, DXGI_FORMAT_R32_FLOAT, dx12Writes: false);
-        normalsTex = bridge.CreateSharedTexture(w, h, normalsFormat, dx12Writes: false);
+        inputsGeneration = fi.Generation;
         maskTex = bridge.CreateSharedTexture(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, dx12Writes: false);
         outputTex = bridge.CreateSharedTexture(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, dx12Writes: true);
         var formats = new[] { DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_FLOAT };
@@ -307,14 +302,9 @@ float4 PSMain(VsOut i) : SV_Target { return Src.SampleLevel(LinearSamp, i.uv, 0)
         var device = bridge.Device;
         var step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         var cpu = heap->GetCPUDescriptorHandleForHeapStart();
-        foreach (var t in new[] { distanceTex, normalsTex, maskTex })
+        foreach (var t in new[] { fi.Distance, fi.Normals, maskTex })
         {
-            var srv = new D3D12_SHADER_RESOURCE_VIEW_DESC
-            {
-                Format = t.Format, ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
-                Shader4ComponentMapping = 0x1688, // D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
-            };
-            srv.Texture2D.MipLevels = 1;
+            var srv = RtScene.SrvDesc(t);
             device->CreateShaderResourceView(t.Resource12, &srv, cpu);
             cpu.ptr += step;
         }
@@ -330,8 +320,8 @@ float4 PSMain(VsOut i) : SV_Target { return Src.SampleLevel(LinearSamp, i.uv, 0)
 
     private void ReleaseTextures()
     {
-        foreach (var t in new[] { distanceTex, normalsTex, maskTex, outputTex }) t?.Dispose();
-        distanceTex = normalsTex = maskTex = outputTex = null;
+        foreach (var t in new[] { maskTex, outputTex }) t?.Dispose();
+        maskTex = outputTex = null;
         for (var i = 0; i < internalTex.Length; i++)
         {
             if (internalTex[i] != 0) ((ID3D12Resource*)internalTex[i])->Release();
@@ -354,7 +344,6 @@ float4 PSMain(VsOut i) : SV_Target { return Src.SampleLevel(LinearSamp, i.uv, 0)
         D3DUtil.Release(ref filterPipeline);
         D3DUtil.Release(ref rootSignature);
         D3DUtil.Release(ref paramsRing);
-        distancePass.Dispose();
         maskCopyPass.Dispose();
         applyPass.Dispose();
     }

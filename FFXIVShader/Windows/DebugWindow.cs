@@ -10,7 +10,7 @@ using FFXIVShader.Render;
 
 namespace FFXIVShader.Windows;
 
-public sealed class DebugWindow : Window
+public sealed partial class DebugWindow : Window
 {
     private readonly Plugin plugin;
     private string report = "";
@@ -31,18 +31,22 @@ public sealed class DebugWindow : Window
         // The viewer only renders while its tab is on screen.
         var viewerVisible = false;
 
+        // Master switch, always on top: compare with the game's own picture.
+        var master = plugin.Configuration.MasterEnabled;
+        if (ImGui.Checkbox("FFXIV Shader ON (untick = the game's own lighting, to compare; also /fxshader toggle)", ref master))
+        {
+            plugin.Configuration.MasterEnabled = master;
+            plugin.Configuration.Save();
+        }
+
         using (var tabs = ImRaii.TabBar("tabs"))
         {
             if (tabs.Success)
             {
                 using (var tab = ImRaii.TabItem("Shader pack"))
                     if (tab.Success) DrawShaderPack();
-                using (var tab = ImRaii.TabItem("Overview"))
-                    if (tab.Success) DrawOverview();
-                using (var tab = ImRaii.TabItem("Effects"))
-                    if (tab.Success) DrawEffects();
-                using (var tab = ImRaii.TabItem("DX12 ray tracing"))
-                    if (tab.Success) DrawRayTracing();
+                using (var tab = ImRaii.TabItem("Diagnostics"))
+                    if (tab.Success) DrawDiagnostics();
                 using (var tab = ImRaii.TabItem("Texture viewer"))
                 {
                     if (tab.Success)
@@ -55,46 +59,6 @@ public sealed class DebugWindow : Window
         }
 
         plugin.Viewer.Enabled = viewerVisible;
-    }
-
-    private void DrawOverview()
-    {
-        var rec = plugin.Recorder;
-        ImGui.TextWrapped($"Hooks: {rec.HookStatus}");
-        ImGui.Text($"Frames seen: {rec.FramesSeen}   Render-target switches last frame: {rec.SetTargetsLastFrame}");
-
-        ImGui.Separator();
-        if (ImGui.Button("Capture one frame's pass list"))
-            rec.Arm();
-        ImGui.SameLine();
-        ImGui.Text(rec.CaptureStatus);
-        if (rec.LastCapturePath is { } path)
-        {
-            ImGui.TextWrapped(path);
-            if (ImGui.Button("Open capture file"))
-                Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
-        }
-
-        var openOnLoad = plugin.Configuration.OpenDebugOnLoad;
-        if (ImGui.Checkbox("Open this window when the plugin loads", ref openOnLoad))
-        {
-            plugin.Configuration.OpenDebugOnLoad = openOnLoad;
-            plugin.Configuration.Save();
-        }
-
-        ImGui.Separator();
-        if ((DateTime.Now - reportTime).TotalMilliseconds > 500)
-        {
-            try { report = RenderInfo.BuildReport(); }
-            catch (Exception e) { report = "Report failed: " + e; }
-            reportTime = DateTime.Now;
-        }
-        if (ImGui.Button("Copy report to clipboard"))
-            ImGui.SetClipboardText(report);
-
-        using var child = ImRaii.Child("report", Vector2.Zero, true, ImGuiWindowFlags.HorizontalScrollbar);
-        if (child.Success)
-            ImGui.TextUnformatted(report);
     }
 
     private void DrawShaderPack()
@@ -114,13 +78,10 @@ public sealed class DebugWindow : Window
             plugin.ToneMap.Settings = tone;
             cfg.ToneEnabled = true;
             plugin.ToneMap.Enabled = true;
-
-            cfg.Ao.Enabled = true;
-            cfg.Ao.Strength = Math.Max(cfg.Ao.Strength, 1.5f);
             cfg.Save();
         }
         ImGui.SameLine();
-        ImGui.TextDisabled("(atmosphere + golden grade + stronger AO)");
+        ImGui.TextDisabled("(atmosphere + golden colour grade)");
         ImGui.Separator();
         ImGui.Spacing();
 
@@ -144,6 +105,8 @@ public sealed class DebugWindow : Window
         }
         ImGui.TextDisabled("If ray-traced effects flicker dark while turning the camera, compare this on and off.");
         ImGui.Separator();
+        DrawPathTracer();
+        ImGui.Separator();
         DrawRtShadows();
         ImGui.Separator();
         DrawGi();
@@ -158,11 +121,43 @@ public sealed class DebugWindow : Window
         ImGui.Spacing();
         ImGui.Separator();
         ImGui.Spacing();
-        DrawAo();
-        ImGui.Spacing();
-        ImGui.Separator();
-        ImGui.Spacing();
         DrawTone();
+    }
+
+    private void DrawPathTracer()
+    {
+        var cfg = plugin.Configuration;
+        var s = cfg.PathTracer;
+        const float w = 280;
+        ImGui.TextColored(new Vector4(1f, 0.85f, 0.5f, 1f), "Path-traced lighting (DX12, for screenshots)");
+        ImGui.TextWrapped("When the camera stops, light is traced the way film renderers do it: sunlight, the sky and clouds, " +
+                          "and light bouncing between surfaces several times. It gets cleaner every frame. While the camera " +
+                          "moves it keeps tracing, following each surface (grainier). Outdoors only for now; needs the Atmosphere effect.");
+        if (ImGui.Checkbox("Enable##pt", ref s.Enabled)) cfg.Save();
+        ImGui.SameLine();
+        ImGui.TextDisabled(plugin.PathTracer.Status);
+        if (ImGui.Checkbox("Also while moving##pt", ref s.WhileMoving)) cfg.Save();
+        ImGui.SameLine();
+        if (ImGui.Checkbox("Denoiser##pt", ref s.Denoise)) cfg.Save();
+        ImGui.SameLine();
+        if (ImGui.Checkbox("Other characters' shadows##pt", ref s.OtherCharacterShadows)) cfg.Save();
+        ImGui.SetNextItemWidth(w);
+        ImGui.SliderInt("Frames of history while moving (more = cleaner, slower to react)##pt", ref s.MovingFrames, 2, 64);
+        SaveWhenDone(cfg);
+        ImGui.SetNextItemWidth(w);
+        ImGui.SliderInt("Light bounces##pt", ref s.Bounces, 1, 8);
+        SaveWhenDone(cfg);
+        ImGui.SetNextItemWidth(w);
+        ImGui.SliderInt("Paths per pixel per frame##pt", ref s.SamplesPerFrame, 1, 8);
+        SaveWhenDone(cfg);
+        Slider("Sun size (degrees; bigger = softer shadows)##pt", ref s.SunSize, 0.1f, 3f, w, cfg);
+        Slider("Lamps in bounced light##pt", ref s.LampStrength, 0f, 3f, w, cfg);
+        Slider("Glowing materials in bounced light##pt", ref s.GlowStrength, 0f, 4f, w, cfg);
+        Slider("Shine (reflections, highlights)##pt", ref s.ShineStrength, 0f, 2f, w, cfg);
+        if (ImGui.Checkbox("My character shadows itself##pt", ref s.CharacterSelfShadow)) cfg.Save();
+        ImGui.SetNextItemWidth(w);
+        ImGui.Combo("Debug view##pt", ref s.DebugView, new[] { "Off", "Sky light only", "Sun light only", "Sun visible (white) / blocked", "Sky rays escaping", "Traced: sunlight part", "Traced: sky + bounce part", "Other characters' shadows (red)" }, 8);
+        if (s.Enabled && s.DebugView != 0) ImGui.TextWrapped(plugin.PathTracer.ProbeReadout);
     }
 
     private void DrawRtShadows()
@@ -216,7 +211,13 @@ public sealed class DebugWindow : Window
             ImGui.Indent();
             ImGui.TextDisabled(gi.RelightStatus);
             Slider("Our lighting (0 = the game's, 1 = ours)##gi", ref s.RelightStrength, 0f, 1f, w, cfg);
-            Slider("Sun vs shade contrast (sun x times the sky)##gi", ref s.SunToSky, 1f, 15f, w, cfg);
+            if (ImGui.Checkbox("Sun brightness from the sky model (matches path tracing; needs Atmosphere)##gi", ref s.PhysicalSun)) cfg.Save();
+            if (!s.PhysicalSun) Slider("Sun vs shade contrast (sun x times the sky)##gi", ref s.SunToSky, 1f, 15f, w, cfg);
+            if (ImGui.Checkbox("Lamp shadows: ray traced (the game's lamp light, blocked where our rays say so)##gi", ref s.OurLamps)) cfg.Save();
+            Slider("Indoor fill (the game's room light under roofs; 0 = only ours)##gi", ref s.IndoorFill, 0f, 1.5f, w, cfg);
+            Slider("Contrast like the game (sun vs shade; 0 = physical sky)##gi", ref s.MatchGameContrast, 0f, 1f, w, cfg);
+            if (ImGui.Checkbox("Hair edges and leaves too (the see-through layer)##gi", ref s.RelightSeeThrough)) cfg.Save();
+            if (s.RelightSeeThrough) { ImGui.SameLine(); ImGui.TextDisabled(gi.SeeThroughStatus); }
             Slider("Sun##gi", ref s.RelightSun, 0f, 3f, w, cfg);
             Slider("Sun colour (0 = white, 1 = the game's warm tint)##gi", ref s.SunTint, 0f, 1.5f, w, cfg);
             Slider("Sun shine on surfaces (highlights, rims)##gi", ref s.Shine, 0f, 3f, w, cfg);
@@ -271,7 +272,7 @@ public sealed class DebugWindow : Window
 
         ImGui.TextColored(new Vector4(1f, 0.85f, 0.5f, 1f), "Ray-traced reflections (DX12)");
         ImGui.TextWrapped("Mirror reflections traced against a 3D copy of the scenery, so they include things off-screen " +
-                          "and behind you. Characters, effects and leaf cut-outs aren't in the 3D copy yet.");
+                          "and behind you. Other players, NPCs, grass and effects aren't in the 3D copy yet.");
         if (ImGui.Checkbox("Enable##refl", ref s.Enabled)) cfg.Save();
         ImGui.SameLine();
         ImGui.TextDisabled(refl.Status);
@@ -307,22 +308,22 @@ public sealed class DebugWindow : Window
         Slider("Puddles##refl", ref s.PuddleAmount, 0f, 1f, w, cfg);
         ImGui.TextDisabled($"Rain now: {plugin.Reflection.RainNow:0.00}   wetness: {plugin.Reflection.Wetness:0.00}  (needs reflections on; recapture the world to find water)");
         ImGui.Separator();
-        if (ImGui.Button("Recapture world##refl")) plugin.RayTest.Capture.Requested = true;
+        if (ImGui.Button("Recapture world##refl")) plugin.Scene.Capture.Requested = true;
         ImGui.SameLine();
         ImGui.TextDisabled("(captured automatically on enable and zone change; recapture after walking far)");
-        ImGui.TextWrapped(plugin.RayTest.Capture.Status);
+        ImGui.TextWrapped(plugin.Scene.Capture.Status);
     }
 
     private void DrawCharacterToggle(string id)
     {
-        var on = plugin.RayTest.IncludeCharacter;
+        var on = plugin.Scene.IncludeCharacter;
         if (ImGui.Checkbox($"Include my character (reflections, GI, shadows)##{id}", ref on))
         {
-            plugin.RayTest.IncludeCharacter = on;
+            plugin.Scene.IncludeCharacter = on;
             plugin.Configuration.RtCharacter = on;
             plugin.Configuration.Save();
         }
-        ImGui.TextDisabled(plugin.RayTest.CharacterStatus);
+        ImGui.TextDisabled(plugin.Scene.CharacterStatus);
     }
 
     private void DrawVolumetric()
@@ -333,8 +334,8 @@ public sealed class DebugWindow : Window
         const float w = 280;
 
         ImGui.TextColored(new Vector4(1f, 0.85f, 0.5f, 1f), "Atmosphere");
-        ImGui.TextWrapped("Sun-coloured haze over the whole view distance, light shafts through the game's own sun shadows, " +
-                          "warm sunlight / cool shade relighting, and a wide bloom. Built for screenshots, not FPS.");
+        ImGui.TextWrapped("Physical sky, volumetric clouds with god rays, light shafts, and air that fades the distance " +
+                          "into the sky's colour. Built for screenshots, not FPS.");
 
         if (ImGui.Checkbox("Enable##vol", ref s.Enabled)) cfg.Save();
         ImGui.SameLine();
@@ -362,31 +363,37 @@ public sealed class DebugWindow : Window
             ImGui.SameLine();
             if (ImGui.Checkbox("Physical sky (daytime)##vol", ref s.SkyEnabled)) cfg.Save();
             ImGui.TextDisabled("Clouds and sky need the sun (outdoors). The first second after loading builds the cloud noise.");
-            ImGui.Text("Weather:");
-            foreach (var (name, cov, dens, thick, sh) in new[]
-                     {
-                         ("Clear", 0.15f, 0.02f, 400f, 0.3f), ("Fair", 0.42f, 0.03f, 600f, 0.5f),
-                         ("Dramatic", 0.58f, 0.045f, 1100f, 0.65f), ("Overcast", 0.9f, 0.05f, 900f, 0.75f),
-                     })
+            if (ImGui.Checkbox("Clouds follow the game's weather##cl", ref s.CloudsFollowWeather)) cfg.Save();
+            if (s.CloudsFollowWeather)
             {
-                ImGui.SameLine();
-                if (ImGui.Button(name + "##clouds"))
-                {
-                    s.CloudsEnabled = true;
-                    s.CloudCoverage = cov; s.CloudDensity = dens; s.CloudThickness = thick; s.CloudShadow = sh;
-                    cfg.Save();
-                }
+                ImGui.TextDisabled(vol.Weather.Status);
+                Slider("Cloud amount (1 = normal for the weather)##cl", ref s.CloudAmount, 0f, 2f, w, cfg);
             }
-            Slider("Coverage##cl", ref s.CloudCoverage, 0f, 1f, w, cfg);
-            ImGui.SetNextItemWidth(w);
-            ImGui.SliderFloat("Thickness inside clouds##cl", ref s.CloudDensity, 0.002f, 0.2f, "%.3f", ImGuiSliderFlags.Logarithmic);
-            SaveWhenDone(cfg);
+            else
+            {
+                ImGui.Text("Look:");
+                foreach (var (name, look) in WeatherClouds.ManualLooks)
+                {
+                    ImGui.SameLine();
+                    if (ImGui.Button(name + "##clouds"))
+                    {
+                        s.CloudsEnabled = true;
+                        s.CloudCoverage = look.Coverage; s.CloudDensity = look.Density;
+                        s.CloudThickness = look.Thickness; s.CloudShadow = look.Shadow;
+                        cfg.Save();
+                    }
+                }
+                Slider("Coverage##cl", ref s.CloudCoverage, 0f, 1f, w, cfg);
+                ImGui.SetNextItemWidth(w);
+                ImGui.SliderFloat("Thickness inside clouds##cl", ref s.CloudDensity, 0.002f, 0.2f, "%.3f", ImGuiSliderFlags.Logarithmic);
+                SaveWhenDone(cfg);
+                Slider("Layer depth##cl", ref s.CloudThickness, 100f, 2500f, w, cfg);
+                Slider("Cloud shadows on the ground##cl", ref s.CloudShadow, 0f, 1f, w, cfg);
+            }
             Slider("Cloud base (above camera)##cl", ref s.CloudBottom, -200f, 2000f, w, cfg);
-            Slider("Layer depth##cl", ref s.CloudThickness, 100f, 2500f, w, cfg);
             Slider("Cloud size##cl", ref s.CloudScale, 500f, 10000f, w, cfg);
             Slider("Sunlight on clouds##cl", ref s.CloudSunLight, 0f, 4f, w, cfg);
             Slider("Skylight on clouds##cl", ref s.CloudAmbient, 0f, 3f, w, cfg);
-            Slider("Cloud shadows on the ground##cl", ref s.CloudShadow, 0f, 1f, w, cfg);
             ImGui.SetNextItemWidth(w);
             ImGui.SliderFloat("God-ray haze (air below the clouds)##cl", ref s.RayHaze, 0f, 0.002f, "%.5f", ImGuiSliderFlags.Logarithmic);
             SaveWhenDone(cfg);
@@ -400,11 +407,6 @@ public sealed class DebugWindow : Window
             SaveWhenDone(cfg);
             Slider("Our sky vs the game's##sky", ref s.SkyMix, 0f, 1f, w, cfg);
             Slider("Sun disk##sky", ref s.SunDisk, 0f, 4f, w, cfg);
-            ImGui.TextWrapped("Finding the real sun: point the camera straight at the sun or moon (in the exact middle of the " +
-                              "screen), then save. Do it a few times at different in-game times.");
-            if (ImGui.Button("Save sky data (camera on the sun/moon)##sky")) plugin.SkyDump.Requested = true;
-            ImGui.SameLine();
-            ImGui.TextDisabled(plugin.SkyDump.Status);
             ImGui.TreePop();
         }
 
@@ -438,72 +440,6 @@ public sealed class DebugWindow : Window
             ImGui.TreePop();
         }
 
-        if (ImGui.TreeNode("Sun & shade relighting##vol"))
-        {
-            Slider("Strength##relight", ref s.RelightStrength, 0f, 1f, w, cfg);
-            Slider("Sun boost##relight", ref s.SunBoost, 0f, 3f, w, cfg);
-            ImGui.SetNextItemWidth(w);
-            ImGui.ColorEdit3("Sunlit tint##relight", ref s.SunTint);
-            SaveWhenDone(cfg);
-            ImGui.SetNextItemWidth(w);
-            ImGui.ColorEdit3("Shade tint##relight", ref s.ShadowTint);
-            SaveWhenDone(cfg);
-            ImGui.TreePop();
-        }
-
-        if (ImGui.TreeNode("Bloom##vol"))
-        {
-            Slider("Intensity##bloom", ref s.BloomIntensity, 0f, 2f, w, cfg);
-            Slider("Spread##bloom", ref s.BloomRadius, 0.5f, 3f, w, cfg);
-            ImGui.TreePop();
-        }
-
-        if (ImGui.CollapsingHeader("Sun shadow check (calibration)"))
-        {
-            ImGui.TextWrapped("Left half: the game's own sun shadows. Right half: ours, red where they disagree. " +
-                              "Expect only thin red outlines (the game softens its shadow edges differently).");
-            var check = vol.ShowShadowCheck;
-            if (ImGui.Checkbox("Show shadow check", ref check)) vol.ShowShadowCheck = check;
-            ImGui.SameLine();
-            ImGui.TextDisabled(vol.CheckStatus);
-            if (ImGui.Button("Save shadow data for analysis")) vol.Dump.Requested = true;
-            ImGui.SameLine();
-            ImGui.TextDisabled(vol.Dump.Status);
-            ImGui.SetNextItemWidth(w);
-            ImGui.SliderFloat("Shadow bias", ref s.ShadowBias, 0f, 0.01f, "%.5f", ImGuiSliderFlags.Logarithmic);
-            SaveWhenDone(cfg);
-        }
-    }
-
-    private void DrawAo()
-    {
-        var cfg = plugin.Configuration;
-        var ao = plugin.Ao;
-        var s = cfg.Ao;
-        const float w = 280;
-
-        ImGui.TextColored(new Vector4(1f, 0.85f, 0.5f, 1f), "Ambient occlusion");
-        ImGui.TextWrapped("Soft shadows where light can't easily reach: corners, under objects, where things meet the ground.");
-
-        if (ImGui.Checkbox("Enable##ao", ref s.Enabled)) cfg.Save();
-        ImGui.SameLine();
-        ImGui.TextDisabled(ao.Status);
-
-        var showOnly = ao.ShowAoOnly;
-        if (ImGui.Checkbox("Show AO only (debug: white = open, dark = occluded)", ref showOnly))
-            ao.ShowAoOnly = showOnly;
-
-        Slider("Strength##ao", ref s.Strength, 0f, 3f, w, cfg);
-        Slider("Radius (world units)##ao", ref s.Radius, 0.2f, 5f, w, cfg);
-        ImGui.SetNextItemWidth(w);
-        ImGui.SliderInt("Directions (quality)##ao", ref s.Directions, 2, 12);
-        SaveWhenDone(cfg);
-        ImGui.SetNextItemWidth(w);
-        ImGui.SliderInt("Steps (quality)##ao", ref s.Steps, 2, 12);
-        SaveWhenDone(cfg);
-        ImGui.SetNextItemWidth(w);
-        ImGui.Combo("Apply to##ao", ref s.Target, AoSettings.TargetNames, AoSettings.TargetNames.Length);
-        SaveWhenDone(cfg);
     }
 
     private void DrawTone()
@@ -530,14 +466,6 @@ public sealed class DebugWindow : Window
         var split = tone.Split > 0;
         if (ImGui.Checkbox("Compare: left side = game's original", ref split))
             tone.Split = split ? 0.5f : 0f;
-
-        if (ImGui.Button("Calibrate (record the game's own tonemap)"))
-        {
-            tone.Calibrator.Requested = true;
-            plugin.Recorder.Arm(); // same moment: also log which textures each pass reads
-        }
-        ImGui.SameLine();
-        ImGui.TextDisabled(tone.Calibrator.Status);
 
         if (ImGui.Button("One click: cinematic camera (film curve, auto exposure, bloom, depth of field)"))
         {
@@ -630,137 +558,5 @@ public sealed class DebugWindow : Window
     private static void SaveWhenDone(Configuration cfg)
     {
         if (ImGui.IsItemDeactivatedAfterEdit()) cfg.Save();
-    }
-
-    private void DrawRayTracing()
-    {
-        var rt = plugin.RayTest;
-        ImGui.TextColored(new Vector4(1f, 0.85f, 0.5f, 1f), "DX12 ray tracing test");
-        ImGui.TextWrapped("A second graphics device (DX12) runs next to the game's DX11 one on the same GPU and ray-traces " +
-                          "a test cube placed in the world. The game's own depth hides it behind real scenery.");
-        ImGui.Spacing();
-        var enabled = rt.Enabled;
-        if (ImGui.Checkbox("Enable ray tracing test", ref enabled)) rt.Enabled = enabled;
-        ImGui.SameLine();
-        if (ImGui.Button("Place cube 6 m in front of the camera")) rt.PlaceRequested = true;
-        ImGui.TextWrapped($"DX12 device: {rt.BridgeInfo}");
-        ImGui.TextWrapped($"Status: {rt.Status}");
-
-        ImGui.Separator();
-        ImGui.TextColored(new Vector4(1f, 0.85f, 0.5f, 1f), "Characters");
-        DrawCharacterToggle("dx12");
-        ImGui.TextDisabled("Check it with the world depth check below: your character should turn grey (= matches the game).");
-        ImGui.TextWrapped("Analysis dump: saves your character's models, skeleton pose and this frame's depth for offline checks.");
-        if (ImGui.Button("Save character data for analysis")) plugin.CharacterDump.Requested = true;
-        ImGui.SameLine();
-        ImGui.TextDisabled(plugin.CharacterDump.Status);
-
-        ImGui.Separator();
-        ImGui.TextColored(new Vector4(1f, 0.85f, 0.5f, 1f), "World capture");
-        ImGui.TextWrapped("Copies the scenery that is loaded right now (buildings, props, terrain) into the ray tracer, " +
-                          "from the game's live scene. Characters, effects and water aren't included yet. Expect a hitch.");
-        if (ImGui.Button("Capture world")) rt.Capture.Requested = true;
-        ImGui.TextWrapped(rt.Capture.Status);
-        if (rt.WorldStatus.Length > 0) ImGui.TextWrapped(rt.WorldStatus);
-        var check = rt.ShowWorldCheck;
-        if (ImGui.Checkbox("Show world depth check (instead of the cube)", ref check))
-        {
-            rt.ShowWorldCheck = check;
-            if (check) rt.Enabled = true;
-        }
-        ImGui.TextDisabled("Grey = matches the game. Red = wrong distance. Yellow = missing from our copy. Blue = extra in our copy. Cyan tint = water surface in our copy.");
-        var cell = rt.TerrainAtCellCentre;
-        if (ImGui.Checkbox("Terrain placement: grid-cell centre (try if the ground is red)", ref cell))
-        {
-            rt.TerrainAtCellCentre = cell;
-            rt.RebuildRequested = true;
-        }
-        var tol = rt.Tolerance * 100f;
-        ImGui.SetNextItemWidth(200);
-        if (ImGui.SliderFloat("Tolerance (% of distance)", ref tol, 0.5f, 10f, "%.1f")) rt.Tolerance = tol / 100f;
-    }
-
-    private void DrawEffects()
-    {
-        var fx = plugin.TestEffect;
-        ImGui.TextWrapped("Milestone 1 test effect. It is drawn into the game's own frame, after the 3D scene " +
-                          "and before the UI, so the UI should stay completely untouched by it.");
-        ImGui.Spacing();
-
-        var enabled = fx.Enabled;
-        if (ImGui.Checkbox("Enable test effect", ref enabled))
-            fx.Enabled = enabled;
-
-        var mode = fx.Mode;
-        ImGui.SetNextItemWidth(300);
-        if (ImGui.Combo("Mode", ref mode, TestEffect.ModeNames, TestEffect.ModeNames.Length))
-            fx.Mode = mode;
-
-        var strength = fx.Strength;
-        ImGui.SetNextItemWidth(300);
-        if (ImGui.SliderFloat("Strength", ref strength, 0f, 1f, "%.2f"))
-            fx.Strength = strength;
-
-        ImGui.Spacing();
-        ImGui.TextWrapped($"Status: {fx.Status}");
-        ImGui.Text($"Ran last frame: {(fx.AppliedLastFrame ? "yes" : "no")}   Frames applied: {fx.FramesApplied}");
-    }
-
-    private void DrawViewer()
-    {
-        var viewer = plugin.Viewer;
-
-        if ((DateTime.Now - targetsTime).TotalSeconds > 1)
-        {
-            try { targets = RenderInfo.ListViewable(); }
-            catch (Exception e) { Plugin.Log.Error(e, "Listing textures"); }
-            targetsTime = DateTime.Now;
-        }
-
-        var selected = targets.FindIndex(t => t.Offset == viewer.SelectedOffset);
-        var preview = selected >= 0 ? targets[selected].Name : "(pick a texture)";
-        ImGui.SetNextItemWidth(260);
-        using (var combo = ImRaii.Combo("Texture", preview))
-        {
-            if (combo.Success)
-            {
-                foreach (var t in targets)
-                {
-                    if (ImGui.Selectable($"{t.Name}  ({t.Description})", t.Offset == viewer.SelectedOffset))
-                        viewer.SelectedOffset = t.Offset;
-                }
-            }
-        }
-
-        var mode = viewer.Mode;
-        ImGui.SetNextItemWidth(260);
-        if (ImGui.Combo("Show", ref mode, TextureViewer.ModeNames, TextureViewer.ModeNames.Length))
-            viewer.Mode = mode;
-
-        if (viewer.Mode == (int)TextureViewer.ViewMode.DepthDistance)
-        {
-            var maxDist = viewer.MaxDistance;
-            ImGui.SetNextItemWidth(260);
-            if (ImGui.SliderFloat("Max distance (white)", ref maxDist, 5f, 5000f, "%.0f", ImGuiSliderFlags.Logarithmic))
-                viewer.MaxDistance = maxDist;
-        }
-        else
-        {
-            var scale = viewer.Scale;
-            ImGui.SetNextItemWidth(260);
-            if (ImGui.SliderFloat("Brightness", ref scale, 0.01f, 100f, "%.2f", ImGuiSliderFlags.Logarithmic))
-                viewer.Scale = scale;
-        }
-
-        if (selected >= 0) ImGui.TextWrapped(targets[selected].Description);
-        ImGui.TextWrapped(viewer.Status);
-
-        var handle = viewer.OutputHandle;
-        if (handle.IsNull || viewer.OutputWidth == 0) return;
-        var avail = ImGui.GetContentRegionAvail();
-        var aspect = (float)viewer.OutputHeight / viewer.OutputWidth;
-        var size = new Vector2(avail.X, avail.X * aspect);
-        if (size.Y > avail.Y && avail.Y > 50) size = new Vector2(avail.Y / aspect, avail.Y);
-        ImGui.Image(handle, size);
     }
 }

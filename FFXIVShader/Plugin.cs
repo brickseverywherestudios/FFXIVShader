@@ -1,4 +1,5 @@
-﻿using System.IO;
+using System;
+using System.IO;
 using Dalamud.Game.Command;
 using Dalamud.Interface.Windowing;
 using Dalamud.IoC;
@@ -18,20 +19,25 @@ public sealed class Plugin : IDalamudPlugin
     [PluginService] internal static IPluginLog Log { get; private set; } = null!;
     [PluginService] internal static IFramework Framework { get; private set; } = null!;
     [PluginService] internal static IDataManager DataManager { get; private set; } = null!;
+    [PluginService] internal static ISigScanner SigScanner { get; private set; } = null!;
     [PluginService] internal static IClientState ClientState { get; private set; } = null!;
+    [PluginService] internal static IObjectTable ObjectTable { get; private set; } = null!;
+    [PluginService] internal static IChatGui ChatGui { get; private set; } = null!;
 
     private const string CommandName = "/fxshader";
 
     public Configuration Configuration { get; }
     public PassRecorder Recorder { get; }
     public TextureViewer Viewer { get; }
-    public TestEffect TestEffect { get; }
     public ToneMapEffect ToneMap { get; }
-    public AoEffect Ao { get; }
     public VolumetricEffect Volumetric { get; }
-    public RayTestEffect RayTest { get; }
+    /// <summary>DX12 device + our copy of the world, shared by every ray-traced effect.</summary>
+    public RtScene Scene { get; }
+    public WorldCheckView WorldCheck { get; }
+    public MaterialView Materials { get; }
     public ReflectionEffect Reflection { get; }
     public GiEffect Gi { get; }
+    public PathTracerEffect PathTracer { get; }
     public RtShadowEffect RtShadows { get; }
     public CharacterDump CharacterDump { get; }
     public SkyDump SkyDump { get; }
@@ -49,32 +55,40 @@ public sealed class Plugin : IDalamudPlugin
 
         Recorder = new PassRecorder(PluginInterface.GetPluginConfigDirectory());
         Viewer = new TextureViewer();
-        TestEffect = new TestEffect();
         ToneMap = new ToneMapEffect(Configuration.Tone, Path.Combine(PluginInterface.GetPluginConfigDirectory(), "captures")) { Enabled = Configuration.ToneEnabled };
-        Ao = new AoEffect(Configuration.Ao);
-        RayTest = new RayTestEffect { IncludeCharacter = Configuration.RtCharacter };
+        Scene = new RtScene { IncludeCharacter = Configuration.RtCharacter };
         Volumetric = new VolumetricEffect(Configuration.Volumetric, Path.Combine(PluginInterface.GetPluginConfigDirectory(), "captures"));
-        Reflection = new ReflectionEffect(Configuration.Reflections, RayTest, Volumetric.Sun);
+        Reflection = new ReflectionEffect(Configuration.Reflections, Scene, Volumetric.Sun);
         CharacterDump = new CharacterDump(Path.Combine(PluginInterface.GetPluginConfigDirectory(), "captures"));
         SkyDump = new SkyDump(Path.Combine(PluginInterface.GetPluginConfigDirectory(), "captures"));
-        Gi = new GiEffect(Configuration.Gi, RayTest, Volumetric.Sun, Reflection.Lights);
+        Gi = new GiEffect(Configuration.Gi, Scene, Volumetric.Sun, Reflection.Lights);
         Gi.Roughness = Configuration.Reflections;
-        RtShadows = new RtShadowEffect(Configuration.RtShadows, RayTest);
+        PathTracer = new PathTracerEffect(Configuration.PathTracer, Scene, Reflection.Lights, Volumetric);
+        Gi.PathTraced = PathTracer;
+        Gi.Atmosphere = Volumetric;
+        PathTracer.Lighting = Configuration.Gi;
+        Reflection.PathTraced = PathTracer;
+        RtShadows = new RtShadowEffect(Configuration.RtShadows, Scene);
+        PathTracer.Shadows = RtShadows;
+        RtShadows.PathTraced = PathTracer;
+        WorldCheck = new WorldCheckView(Scene);
+        Materials = new MaterialView();
         PhotoMode.Enabled = Configuration.PhotoMode;
         RenderInfo.UseCameraSnapshot = Configuration.CameraSnapshot;
         unsafe
         {
             Recorder.BeforeSetTarget = cmd =>
             {
+                if (!Configuration.MasterEnabled) return;   // master switch off: the game's own picture
                 CharacterDump.OnSetTarget(cmd);
                 RtShadows.OnSetTarget(cmd);    // as lighting starts: our shadows become the game's shadow mask
                 Gi.OnSetTarget(cmd);           // first: reflections then see the GI-lit scene
                 Reflection.OnSetTarget(cmd);   // before the atmosphere: the haze also covers reflections
                 Volumetric.OnSetTarget(cmd);
-                RayTest.OnSetTarget(cmd);
-                Ao.OnSetTarget(cmd);
+                PathTracer.OnSetTarget(cmd);   // after the atmosphere: it lights with this frame's sky map
                 ToneMap.OnSetTarget(cmd);
-                TestEffect.OnSetTarget(cmd);
+                WorldCheck.OnSetTarget(cmd);   // diagnostics, last: over the finished scene
+                Materials.OnSetTarget(cmd);
             };
         }
         Recorder.BeforePresent = () =>
@@ -85,10 +99,12 @@ public sealed class Plugin : IDalamudPlugin
             RtShadows.OnPresent();
             Reflection.OnPresent();
             Volumetric.OnPresent();
-            RayTest.OnPresent();
-            Ao.OnPresent();
+            PathTracer.OnPresent();
             ToneMap.OnPresent();
-            TestEffect.OnPresent();
+            WorldCheck.OnPresent();
+            Materials.OnPresent();
+            Scene.OnPresent();
+            SunState.Update(Volumetric.Sun.CascadesLastFrame);   // after Volumetric counted this frame's cascades
             Viewer.Render();
         };
 
@@ -98,7 +114,8 @@ public sealed class Plugin : IDalamudPlugin
 
         CommandManager.AddHandler(CommandName, new CommandInfo(OnCommand)
         {
-            HelpMessage = "Open the FFXIV Shader debug window. '/fxshader capture' records one frame's pass list.",
+            HelpMessage = "Open the FFXIV Shader debug window. '/fxshader toggle' switches everything on/off (compare with the game's own look; " +
+                          "put it in a macro on your hotbar). '/fxshader capture' records one frame's pass list.",
         });
 
         PluginInterface.UiBuilder.Draw += windowSystem.Draw;
@@ -131,26 +148,41 @@ public sealed class Plugin : IDalamudPlugin
         Recorder.BeforeSetTarget = null;
         Recorder.Dispose();
         Viewer.Dispose();
-        TestEffect.Dispose();
         ToneMap.Dispose();
-        Ao.Dispose();
-        Volumetric.Dispose();
-        Gi.Dispose();           // before RayTest: it uses RayTest's DX12 bridge
+        // Everything that uses the shared DX12 bridge goes before Scene, which owns it. Volumetric owns the
+        // sun data (Sun) that GI and reflections read.
+        WorldCheck.Dispose();
+        Materials.Dispose();
+        Gi.Dispose();
+        PathTracer.Dispose();
         RtShadows.Dispose();
-        Reflection.Dispose();   // before RayTest: it uses RayTest's DX12 bridge
-        RayTest.Dispose();
+        Reflection.Dispose();
+        Volumetric.Dispose();
+        Scene.Dispose();
     }
+
+    private DateTime lastCalibrationSave = DateTime.MinValue;
 
     private void OnFrameworkUpdate(IFramework framework)
     {
         RenderInfo.SnapshotCamera();
-        VolumetricEffect.GameLightingReplaced = Configuration.Gi.Enabled && Configuration.Gi.Relight;
-        VolumetricEffect.CinematicBloom = Configuration.ToneEnabled && Configuration.Tone.Mode == 2 && Configuration.Tone.CinematicOwnCurve && Configuration.Tone.Bloom > 0;
+        SunState.Territory = ClientState.TerritoryType;
+        var physicalRelight = Configuration.Gi.Enabled && Configuration.Gi.Relight && Configuration.Gi.PhysicalSun;
+        VolumetricEffect.WantSkyEnvironment = Configuration.PathTracer.Enabled || physicalRelight;
+        VolumetricEffect.LightingHasCloudShadows = physicalRelight;
+        if (Volumetric.CalibrationChanged && DateTime.UtcNow - lastCalibrationSave > TimeSpan.FromMinutes(1))
+        {
+            Volumetric.CalibrationChanged = false;
+            lastCalibrationSave = DateTime.UtcNow;
+            Configuration.Save();
+        }
+        Volumetric.Weather.OnFrameworkUpdate(ClientState.TerritoryType, (float)framework.UpdateDelta.TotalSeconds);
         UpdatePlayerFocus();
         CharacterDump.OnFrameworkUpdate();
         SkyDump.OnFrameworkUpdate();
-        Reflection.OnFrameworkUpdate(ClientState.TerritoryType, Configuration.Reflections.Enabled || Configuration.Gi.Enabled || Configuration.RtShadows.Enabled);
-        RayTest.Capture.OnFrameworkUpdate();
+        Reflection.OnFrameworkUpdate(ClientState.TerritoryType, Configuration.Reflections.Enabled || Configuration.Gi.Enabled || Configuration.RtShadows.Enabled || Configuration.PathTracer.Enabled);
+        Scene.Capture.OnFrameworkUpdate();
+        NearbyCharacters.OnFrameworkUpdate(ObjectTable);
     }
 
     /// <summary>Distance from the camera to the player's chest: what the cinematic camera focuses on.</summary>
@@ -170,8 +202,16 @@ public sealed class Plugin : IDalamudPlugin
 
     private void OnCommand(string command, string args)
     {
-        if (args.Trim().Equals("capture", System.StringComparison.OrdinalIgnoreCase))
+        var a = args.Trim();
+        if (a.Equals("capture", System.StringComparison.OrdinalIgnoreCase))
             Recorder.Arm();
+        else if (a.Equals("toggle", System.StringComparison.OrdinalIgnoreCase) || a.Equals("on", System.StringComparison.OrdinalIgnoreCase) ||
+                 a.Equals("off", System.StringComparison.OrdinalIgnoreCase))
+        {
+            Configuration.MasterEnabled = a.Equals("toggle", System.StringComparison.OrdinalIgnoreCase) ? !Configuration.MasterEnabled : a.Equals("on", System.StringComparison.OrdinalIgnoreCase);
+            Configuration.Save();
+            ChatGui.Print($"FFXIV Shader: {(Configuration.MasterEnabled ? "on" : "off (the game's own picture)")}.");
+        }
         else
             debugWindow.Toggle();
     }

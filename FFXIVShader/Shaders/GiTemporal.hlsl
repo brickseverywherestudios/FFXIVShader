@@ -13,14 +13,17 @@ void main(uint2 id : SV_DispatchThreadID)
     float4 current = RawGi[id];
     if (!IsSurface(dist))
     {
-        if (even) { HistoryA[id] = current; InfoA[id] = float2(1e6, 0); }
-        else      { HistoryB[id] = current; InfoB[id] = float2(1e6, 0); }
+        if (even) { HistoryA[id] = current; InfoA[id] = float4(1e6, 0, 1, 0); }
+        else      { HistoryB[id] = current; InfoB[id] = float4(1e6, 0, 1, 0); }
+        LampVisOut[id] = float2(1, 0);
         return;
     }
     float3 pos = InvView3.xyz + ViewRayWorld((id + 0.5) / float2(Width, Height)) * dist;
 
     float4 result = current;
     float histLen = 1;
+    float2 visNow = even ? InfoA[id].zw : InfoB[id].zw;  // this frame's lamp samples (Gi.hlsl)
+    float2 vis = visNow;
     if (HistoryValid != 0)
     {
         float4 p1 = float4(pos, 1);
@@ -31,7 +34,7 @@ void main(uint2 id : SV_DispatchThreadID)
             if (all(abs(ndc) < 1))
             {
                 int2 prev = min(int2(float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) * float2(Width, Height)), int2(Width - 1, Height - 1));
-                float2 info = even ? InfoB[prev] : InfoA[prev];
+                float4 info = even ? InfoB[prev] : InfoA[prev];
                 float expected = length(pos - PrevCamPos);
                 if (abs(info.x - expected) < 0.04 * expected + 0.1)      // same surface as last frame
                 {
@@ -53,10 +56,12 @@ void main(uint2 id : SV_DispatchThreadID)
                     }
                     histLen = min(info.y + 1, MaxHistory);
                     result = lerp(history, current, 1 / histLen);
+                    vis = lerp(info.zw, visNow, 1 / histLen);
                 }
             }
         }
     }
-    if (even) { HistoryA[id] = result; InfoA[id] = float2(dist, histLen); }
-    else      { HistoryB[id] = result; InfoB[id] = float2(dist, histLen); }
+    if (even) { HistoryA[id] = result; InfoA[id] = float4(dist, histLen, vis); }
+    else      { HistoryB[id] = result; InfoB[id] = float4(dist, histLen, vis); }
+    LampVisOut[id] = vis;
 }

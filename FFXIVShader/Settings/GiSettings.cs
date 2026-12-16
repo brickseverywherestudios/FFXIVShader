@@ -39,6 +39,20 @@ public class GiSettings
     /// Light every surface with our sun, ray-traced sky + bounce light and the game's lamps, inside the game's
     /// own lighting buffer (before fog, transparency, bloom). Replaces the "Bounced light" composite.
     /// </summary>
+    /// <summary>Sun brightness and colour from the sky model, the same as the path tracer (no jump when the camera
+    /// stops); off = scaled from the game's own sun (SunToSky).</summary>
+    public bool PhysicalSun = true;
+    /// <summary>Lamps, torches and crystals cast ray-traced shadows: the game's own lamp light (measured from its
+    /// lighting) is darkened where our rays find the lamp blocked; glowing surfaces keep it unchanged. Off = the
+    /// game's lamp light as it is.</summary>
+    public bool OurLamps = true;
+    /// <summary>Under roofs, how much of the game's own ambient light stays (its stand-in for lamp light bounced
+    /// around a room). 0 = only ours.</summary>
+    public float IndoorFill = 1.0f;
+    /// <summary>Also relight the see-through layer (soft hair edges, tail fur, leaf cards) with our light.</summary>
+    public bool RelightSeeThrough = true;
+    /// <summary>Dim our sky + bounce light so sunlit vs shaded matches the game's contrast (1 = fully, 0 = physical).</summary>
+    public float MatchGameContrast = 1.0f;
     public bool Relight = true;
     /// <summary>0 = the game's lighting, 1 = fully ours.</summary>
     public float RelightStrength = 1.0f;

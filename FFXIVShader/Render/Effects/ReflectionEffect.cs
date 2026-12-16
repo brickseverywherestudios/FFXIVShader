@@ -18,14 +18,14 @@ using RenderTargetManager = FFXIVClientStructs.FFXIV.Client.Graphics.Render.Rend
 namespace FFXIVShader.Render;
 
 /// <summary>
-/// Effect #4: ray-traced reflections (DX12, against the captured world). Runs where the HDR scene is
+/// ray-traced reflections (DX12, against the captured world). Runs where the HDR scene is
 /// complete and the game's bloom/exposure is about to start (same moment as the atmosphere, and
 /// before it, so the haze also covers reflections):
 ///  1. DX11: per-pixel camera distance, plus copies of the game's normals (gBuffers[4]) and HDR scene
 ///     (Unk68), into shared textures; signal.
 ///  2. DX12: Reflect.hlsl traces one mirror ray per pixel against the world; signal.
 ///  3. DX11: wait (on the GPU), then blend the reflections into the HDR scene by their Fresnel weight.
-/// Uses the DX12 bridge and captured world owned by <see cref="RayTestEffect"/>; asks for a world
+/// Uses the DX12 bridge and captured world owned by <see cref="RtScene"/>; asks for a world
 /// capture on first use and after zone changes.
 /// </summary>
 [SupportedOSPlatform("windows10.0.19043")]
@@ -34,9 +34,11 @@ public sealed unsafe class ReflectionEffect : IDisposable
     public ReflectionSettings Settings;
     public string Status { get; private set; } = "Off.";
     public LightCapture Lights { get; } = new();
+    /// <summary>When its result lit this frame, ordinary reflections are skipped (its shine has them); water and rain stay.</summary>
+    public PathTracerEffect? PathTraced;
 
-    private readonly RayTestEffect rt;
-    private readonly FullscreenPass distancePass, compositePass;
+    private readonly RtScene rt;
+    private readonly FullscreenPass compositePass;
     private ID3D12RootSignature* rootSignature;
     private ID3D12PipelineState* pipeline;
     private ID3D12PipelineState* resolvePipeline;
@@ -49,7 +51,8 @@ public sealed unsafe class ReflectionEffect : IDisposable
     private const int ParamsSlotSize = 512;
     private static readonly int LightsSlotSize = LightCapture.MaxLights * sizeof(LightCapture.GpuLight);
     private ID3D12DescriptorHeap* heap;
-    private Dx12Bridge.SharedTexture? distanceTex, normalsTex, sceneTex, sunTex, outputTex, albedoTex;
+    private Dx12Bridge.SharedTexture? sceneTex, sunTex, outputTex;
+    private int inputsGeneration = -1;
     private readonly FullscreenPass sunPass;
     private readonly SunShadow sun;
     private bool broken, lightingSeen, transparentSeen, done;
@@ -85,7 +88,6 @@ public sealed unsafe class ReflectionEffect : IDisposable
     private Vector3 prevCamPos;
     private ID3D12PipelineState* temporalPipeline, filterPipeline;
     private readonly nint[] internalTex = new nint[6]; // raw, historyA, historyB, infoA, infoB, roughness
-    private Dx12Bridge.SharedTexture? materialTex;
 
     // Rain wetness, eased in and out (ground soaks in ~20 s, dries in ~90 s).
     private readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
@@ -99,62 +101,33 @@ public sealed unsafe class ReflectionEffect : IDisposable
         var now = clock.Elapsed.TotalSeconds;
         var dt = (float)Math.Clamp(now - lastTime, 0, 1);
         lastTime = now;
-        var env = FFXIVClientStructs.FFXIV.Client.Graphics.Environment.EnvManager.Instance();
-        RainNow = env != null ? Math.Clamp(env->EnvState.Rain, 0, 1) : 0;
+        RainNow = WeatherClouds.ReadRain();
         var target = Math.Max(Settings.WetWhenRaining && RainNow > 0.01f ? Math.Max(RainNow, 0.6f) : 0, Math.Clamp(Settings.ManualWetness, 0, 1));
         wetness = target > wetness ? Math.Min(target, wetness + dt / 20f) : Math.Max(target, wetness - dt / 90f);
         if (Settings.ManualWetness > 0 && target >= wetness) wetness = Math.Max(wetness, Math.Clamp(Settings.ManualWetness, 0, 1));
         return wetness;
     }
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct SunParams { public Vector4 InvView0, InvView1, InvView2, Valid; }
-
-    // Writes the sun direction (world space) into a 1x1 texture for the DX12 side. The direction only
-    // exists on the GPU: in the game's shadow constants, copied every frame by SunShadow (bound as b6).
+    // Writes the sun into a 1x1 texture for the DX12 side: xyz = direction towards it (world space; the sun as
+    // drawn, the moon at night: SunState.ToVisibleBody), w = 1 when there is an outdoor sun.
     internal const string SunHlsl = @"
-cbuffer Params : register(b0) { float4 InvView0; float4 InvView1; float4 InvView2; float4 Valid; };
-cbuffer SunData : register(b6) { float4 SunRows[32]; };
-float4 PSMain(VsOut i) : SV_Target
-{
-    if (Valid.x < 0.5) return float4(0, 1, 0, 0);
-    float3 v = normalize(SunRows[1].xyz);
-    return float4(normalize(v.x * InvView0.xyz + v.y * InvView1.xyz + v.z * InvView2.xyz), 1);
-}";
+cbuffer Params : register(b0) { float4 Sun; };
+float4 PSMain(VsOut i) : SV_Target { return Sun.w > 0.5 ? Sun : float4(0, 1, 0, 0); }";
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct DistanceParams { public float P11, P22, Near, Pad; }
-
-    // Like RayTestEffect.DistanceHlsl, but character pixels get a NEGATIVE distance so they don't reflect:
-    // characters aren't in the world copy, and gBuffers[3] is black exactly on characters.
-    internal const string DistanceHlsl = @"
-Texture2D<float> Depth : register(t0);
-Texture2D<float4> MaterialData : register(t1);    // gBuffers[3]
-SamplerState PointSamp : register(s0);
-cbuffer Params : register(b0) { float P11; float P22; float Near; float Pad; };
-float4 PSMain(VsOut i) : SV_Target
-{
-    float d = Depth.SampleLevel(PointSamp, i.uv, 0);
-    if (d <= 0) return 1e6;                                   // sky
-    float dist = Near / d;
-    float2 ndc = float2(i.uv.x * 2 - 1, 1 - i.uv.y * 2);
-    float len = length(float3(ndc.x * dist / P11, ndc.y * dist / P22, -dist));
-    float3 m = MaterialData.SampleLevel(PointSamp, i.uv, 0).rgb;
-    return (max(m.r, max(m.g, m.b)) < 1e-4 ? -len : len).xxxx;
-}";
+    /// <summary>The constants for <see cref="SunHlsl"/> (16 bytes).</summary>
+    internal static Vector4 SunConstants() => new(SunState.ToVisibleBody, SunState.Valid && SunState.Outdoors ? 1 : 0);
 
     private const string CompositeHlsl = @"
 Texture2D<float4> Reflection : register(t0);
 SamplerState PointSamp : register(s0);
 float4 PSMain(VsOut i) : SV_Target { return Reflection.SampleLevel(PointSamp, i.uv, 0); }";
 
-    public ReflectionEffect(ReflectionSettings settings, RayTestEffect rt, SunShadow sun)
+    public ReflectionEffect(ReflectionSettings settings, RtScene rt, SunShadow sun)
     {
         Settings = settings;
         this.rt = rt;
         this.sun = sun;
-        sunPass = new FullscreenPass("Reflection sun", SunHlsl, sizeof(SunParams), FullscreenPass.WriteAll());
-        distancePass = new FullscreenPass("Reflection distance", DistanceHlsl, sizeof(DistanceParams), FullscreenPass.WriteAll());
+        sunPass = new FullscreenPass("Reflection sun", SunHlsl, 16, FullscreenPass.WriteAll());
         compositePass = new FullscreenPass("Reflection composite", CompositeHlsl, 16, FullscreenPass.AlphaBlendRgb());
     }
 
@@ -219,15 +192,12 @@ float4 PSMain(VsOut i) : SV_Target { return Reflection.SampleLevel(PointSamp, i.
         var cam = RenderInfo.GetRenderCamera();
         var depth = rtm->DepthStencil;
         var scene = RenderInfo.TextureAt(rtm, Unk68Offset);
-        var normals = rtm->GBuffers[4].Value;
-        var albedo = rtm->GBuffers[2].Value;
-        var material = rtm->GBuffers[1].Value;
-        if (cam == null || depth == null || scene == null || normals == null || albedo == null || material == null ||
-            scene->D3D11Texture2D == null || normals->D3D11Texture2D == null || albedo->D3D11Texture2D == null || material->D3D11Texture2D == null)
+        var fi = rt.GetFrameInputs(rtm);
+        if (cam == null || depth == null || scene == null || fi == null || scene->D3D11Texture2D == null)
         { Status = "Skipped: a required texture is missing."; return; }
         var w = scene->ActualWidth;
         var h = scene->ActualHeight;
-        EnsureTextures(bridge, w, h, Format(normals), Format(scene), Format(albedo), Format(material));
+        EnsureTextures(bridge, w, h, Format(scene), fi);
 
         // Camera matrices: view (world -> view) and its inverse, row-vector convention.
         var v = (Matrix4x4)cam->ViewMatrix;
@@ -235,23 +205,9 @@ float4 PSMain(VsOut i) : SV_Target { return Reflection.SampleLevel(PointSamp, i.
         if (!Matrix4x4.Invert(v, out var inv)) return;
 
         // 1. DX11 inputs.
-        var dp = new DistanceParams { P11 = cam->ProjectionMatrix.M11, P22 = cam->ProjectionMatrix.M22, Near = cam->NearPlane };
-        Span<nint> distIn = stackalloc nint[] { FullscreenPass.Srv(depth), FullscreenPass.Srv(rtm->GBuffers[3].Value) };
-        if (!distancePass.Draw(distanceTex!.View11, distIn, &dp)) { Status = "Distance pass: " + distancePass.Error; return; }
-        CopyInto(normalsTex!, normals);
         CopyInto(sceneTex!, scene);
-        CopyInto(albedoTex!, albedo);
-        CopyInto(materialTex!, material);
-        Span<nint> sunCbs = stackalloc nint[6];
-        var sp = new SunParams
-        {
-            InvView0 = new Vector4(inv.M11, inv.M12, inv.M13, 0),
-            InvView1 = new Vector4(inv.M21, inv.M22, inv.M23, 0),
-            InvView2 = new Vector4(inv.M31, inv.M32, inv.M33, 0),
-            Valid = new Vector4(sun.TryGetBuffers(sunCbs) ? 1 : 0, 0, 0, 0),
-        };
-        if (!sunPass.Draw(sunTex!.View11, ReadOnlySpan<nint>.Empty, &sp, sp.Valid.X > 0 ? sunCbs : ReadOnlySpan<nint>.Empty))
-        { Status = "Sun pass: " + sunPass.Error; return; }
+        var sp = SunConstants();
+        if (!sunPass.Draw(sunTex!.View11, ReadOnlySpan<nint>.Empty, &sp)) { Status = "Sun pass: " + sunPass.Error; return; }
         var ready = bridge.SignalFromDx11();
 
         // 2. DX12 trace.
@@ -259,7 +215,7 @@ float4 PSMain(VsOut i) : SV_Target { return Reflection.SampleLevel(PointSamp, i.
         var p = new Params
         {
             P11 = cam->ProjectionMatrix.M11, P22 = cam->ProjectionMatrix.M22, Width = w, Height = h,
-            Strength = Math.Max(0, s.Strength), F0 = Math.Clamp(s.F0, 0, 1), FloorsOnly = s.FloorsOnly ? 1 : 0,
+            Strength = PathTraced?.AppliedThisFrame == true ? 0 : Math.Max(0, s.Strength), F0 = Math.Clamp(s.F0, 0, 1), FloorsOnly = s.FloorsOnly ? 1 : 0,
             MaxDistance = Math.Max(10, s.MaxDistance),
             InvView0 = new Vector4(inv.M11, inv.M12, inv.M13, 0),
             InvView1 = new Vector4(inv.M21, inv.M22, inv.M23, 0),
@@ -446,53 +402,36 @@ float4 PSMain(VsOut i) : SV_Target { return Reflection.SampleLevel(PointSamp, i.
         }
     }
 
-    private void EnsureTextures(Dx12Bridge bridge, uint w, uint h, DXGI_FORMAT normalsFormat, DXGI_FORMAT sceneFormat, DXGI_FORMAT albedoFormat, DXGI_FORMAT materialFormat)
+    private void EnsureTextures(Dx12Bridge bridge, uint w, uint h, DXGI_FORMAT sceneFormat, RtScene.FrameInputs fi)
     {
-        if (outputTex != null && outputTex.Width == w && outputTex.Height == h && normalsTex!.Format == normalsFormat &&
-            sceneTex!.Format == sceneFormat && albedoTex!.Format == albedoFormat && materialTex!.Format == materialFormat) return;
+        if (outputTex != null && outputTex.Width == w && outputTex.Height == h && sceneTex!.Format == sceneFormat &&
+            inputsGeneration == fi.Generation) return;
         bridge.WaitIdle();
-        foreach (var t in new[] { distanceTex, normalsTex, sceneTex, sunTex, outputTex, albedoTex, materialTex }) t?.Dispose();
+        foreach (var t in new[] { sceneTex, sunTex, outputTex }) t?.Dispose();
         ReleaseInternal();
         historyValid = false;
-        albedoTex = bridge.CreateSharedTexture(w, h, albedoFormat, dx12Writes: false);
-        materialTex = bridge.CreateSharedTexture(w, h, materialFormat, dx12Writes: false);
-        distanceTex = bridge.CreateSharedTexture(w, h, DXGI_FORMAT_R32_FLOAT, dx12Writes: false);
+        inputsGeneration = fi.Generation;
         sunTex = bridge.CreateSharedTexture(1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, dx12Writes: false); // DX12-created RGBA32F fails to open in DX11 (0x80070057), tested
-        normalsTex = bridge.CreateSharedTexture(w, h, normalsFormat, dx12Writes: false);
         sceneTex = bridge.CreateSharedTexture(w, h, sceneFormat, dx12Writes: false);
         outputTex = bridge.CreateSharedTexture(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, dx12Writes: true);
 
         var device = bridge.Device;
         var step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         var cpu = heap->GetCPUDescriptorHandleForHeapStart();
-        foreach (var t in new[] { distanceTex, normalsTex, sceneTex, sunTex })
+        foreach (var t in new[] { fi.Distance, fi.Normals, sceneTex, sunTex })
         {
-            var srv = new D3D12_SHADER_RESOURCE_VIEW_DESC
-            {
-                Format = t.Format, ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
-                Shader4ComponentMapping = 0x1688, // D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
-            };
-            srv.Texture2D.MipLevels = 1;
+            var srv = RtScene.SrvDesc(t);
             device->CreateShaderResourceView(t.Resource12, &srv, cpu);
             cpu.ptr += step;
         }
         var uav = new D3D12_UNORDERED_ACCESS_VIEW_DESC { Format = DXGI_FORMAT_R16G16B16A16_FLOAT, ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D };
         device->CreateUnorderedAccessView(outputTex.Resource12, null, &uav, cpu);
         cpu.ptr += step;
-        var albedoSrv = new D3D12_SHADER_RESOURCE_VIEW_DESC
-        {
-            Format = albedoTex.Format, ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
-            Shader4ComponentMapping = 0x1688,
-        };
-        albedoSrv.Texture2D.MipLevels = 1;
-        device->CreateShaderResourceView(albedoTex.Resource12, &albedoSrv, cpu); // t12, after the UAV in the table
+        var albedoSrv = RtScene.SrvDesc(fi.Albedo);
+        device->CreateShaderResourceView(fi.Albedo.Resource12, &albedoSrv, cpu);     // t12, after the UAV in the table
         cpu.ptr += step;
-        var materialSrv = new D3D12_SHADER_RESOURCE_VIEW_DESC
-        {
-            Format = materialTex.Format, ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D, Shader4ComponentMapping = 0x1688,
-        };
-        materialSrv.Texture2D.MipLevels = 1;
-        device->CreateShaderResourceView(materialTex.Resource12, &materialSrv, cpu);           // t16
+        var materialSrv = RtScene.SrvDesc(fi.Material);
+        device->CreateShaderResourceView(fi.Material.Resource12, &materialSrv, cpu); // t16
         cpu.ptr += step;
         // u2..u7: raw, history A/B, info A/B, roughness.
         var formats = new[]
@@ -517,7 +456,7 @@ float4 PSMain(VsOut i) : SV_Target { return Reflection.SampleLevel(PointSamp, i.
     public void Dispose()
     {
         rt.Bridge?.WaitIdle();
-        foreach (var t in new[] { distanceTex, normalsTex, sceneTex, sunTex, outputTex, albedoTex, materialTex }) t?.Dispose();
+        foreach (var t in new[] { sceneTex, sunTex, outputTex }) t?.Dispose();
         ReleaseInternal();
         D3DUtil.Release(ref temporalPipeline);
         D3DUtil.Release(ref filterPipeline);
@@ -529,7 +468,6 @@ float4 PSMain(VsOut i) : SV_Target { return Reflection.SampleLevel(PointSamp, i.
         D3DUtil.Release(ref lightsRing);
         D3DUtil.Release(ref stats);
         D3DUtil.Release(ref rootSignature);
-        distancePass.Dispose();
         compositePass.Dispose();
     }
 }

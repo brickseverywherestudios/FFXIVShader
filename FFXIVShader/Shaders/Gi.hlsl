@@ -8,6 +8,44 @@
 uint Hash(uint x) { x ^= x >> 16; x *= 0x7feb352d; x ^= x >> 15; x *= 0x846ca68b; x ^= x >> 16; return x; }
 float Rand(inout uint s) { s = Hash(s); return (s & 0xFFFFFF) / 16777216.0; }
 
+bool LampVisible(float3 o, float3 d, float len, uint mask)
+{
+    RayDesc r;
+    r.Origin = o; r.Direction = d; r.TMin = 0.01; r.TMax = len;
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
+    q.TraceRayInline(World, RAY_FLAG_NONE, mask, r);
+    TRACE_WITH_CUTOUTS(q)
+    return q.CommittedStatus() == COMMITTED_NOTHING;
+}
+
+// How much of the game's lamp light reaches a surface (1 = all, 0 = all blocked): one lamp chosen by resampling
+// (RIS: eight random candidates weighed by how much they would light this spot), then shadow-tested. Averaged over
+// frames (GiTemporal) this is the lit fraction of the lamps' light; the relight multiplies the game's own lamp
+// light by it, so brightness, colour and falloff stay exactly the game's and only the shadows are ours.
+float LampVisibility(float3 p, float3 n, uint mask, inout uint seed, out float ourLuma)
+{
+    ourLuma = 0;
+    if (LightCount == 0) return 1;
+    const int Candidates = 8;
+    float wSum = 0, chosenD = 0;
+    float3 toLamp = 0;
+    [loop] for (int k = 0; k < Candidates; k++)
+    {
+        GpuLight l = Lights[min((uint)(Rand(seed) * LightCount), LightCount - 1)];
+        float3 d3 = l.Position - p;
+        float d = length(d3);
+        if (d >= l.Range) continue;
+        float3 dir = d3 / max(d, 1e-3);
+        float w = dot(l.Color, float3(0.2126, 0.7152, 0.0722)) * pow(saturate(1 - d / l.Range), l.FalloffPower) * saturate(dot(n, dir));
+        if (w <= 1e-6) continue;
+        wSum += w;
+        if (Rand(seed) * wSum < w) { toLamp = dir; chosenD = d; }
+    }
+    if (wSum <= 0) return 1;
+    ourLuma = wSum / Candidates * LightCount;          // our formula's unshadowed lamp light here (luma, estimate)
+    return LampVisible(p + n * 0.02, toLamp, max(chosenD - 0.15, 0.01), mask) ? 1 : 0;
+}
+
 float3 CosineSample(float3 n, float u1, float u2)
 {
     float r = sqrt(u1), phi = 6.2831853 * u2;
@@ -67,19 +105,24 @@ void main(uint2 id : SV_DispatchThreadID)
             if (Project(hit, uv, px, camDist) && abs(abs(GameDistance[px]) - camDist) < 0.03 * camDist + 0.15)
             {
                 // The game lit this spot (direct light). Add our previous GI there: light bouncing again.
-                float3 hitAlbedo = pow(Albedo[px].rgb, 2.2);
+                float3 hitAlbedo = Albedo[px].rgb * Albedo[px].rgb;   // stored as its square root
                 radiance += Scene[px].rgb + hitAlbedo * Output[px].rgb * Feedback;
             }
             else radiance += ShadeTraced(q, hit, dir, sky) * AutoScale();
         }
         else
         {
-            radiance += sky * SkyBrightness;                             // open sky
+            radiance += ((Flags & FlagSkyMap) != 0 ? SkyMapAt(dir) : sky) * SkyBrightness;   // open sky
             open += 1;
         }
     }
     radiance /= rays;
     open /= rays;
+    // How much of the lamps' light reaches this surface: this frame's sample, blended over frames by GiTemporal.
+    float ourLuma;
+    float vis = LampVisibility(pos - viewDir * (dist * 0.004) + n * (0.05 + dist * 0.001), n, mask, seed, ourLuma);
+    if ((Frame & 1) == 0) InfoA[id] = float4(InfoA[id].xy, vis, ourLuma);
+    else                  InfoB[id] = float4(InfoB[id].xy, vis, ourLuma);
 
     RawGi[id] = float4(min(radiance, 64), open);                        // clamp fireflies
 }

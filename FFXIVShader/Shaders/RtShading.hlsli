@@ -12,7 +12,7 @@ static const float SkyDistance = 1e5;
 RWByteAddressBuffer CharColours : register(u11);   // learned character colours (Shaders/CharResolve.hlsl)
 
 // Our posed character at this game pixel? Traces the camera ray against the character only and checks
-// that it lands where the game drew the pixel. Robust where the gBuffers[3] mask isn't.
+// that it lands where the game drew the pixel (finds which of its meshes it is).
 bool CharacterPixel(float3 camPos, float3 dir, float dist, out uint mesh)
 {
     mesh = 0;
@@ -30,11 +30,11 @@ bool CharacterPixel(float3 camPos, float3 dir, float dist, out uint mesh)
     return true;
 }
 
-// Add one sample of the game's surface colour (gBuffers[2], sRGB-encoded) to a character mesh.
+// Add one sample of the game's surface colour (gBuffers[2], stored as its square root) to a character mesh.
 void LearnCharacterColour(uint mesh, float3 albedoSrgb)
 {
     if (mesh >= 256) return;
-    uint3 v = (uint3)(saturate(pow(albedoSrgb, 2.2)) * 255 + 0.5);
+    uint3 v = (uint3)(saturate(albedoSrgb * albedoSrgb) * 255 + 0.5);   // gBuffers[2] holds the square root
     uint o = mesh * 32, unused;
     CharColours.InterlockedAdd(o, v.r, unused);
     CharColours.InterlockedAdd(o + 4, v.g, unused);
@@ -120,15 +120,19 @@ float3 ShadeTraced(RayQuery<RAY_FLAG_NONE> q, float3 hit, float3 rayDir, float3 
         albedo *= m.Diffuse;
         emissive = m.Emissive;
     }
-    float3 n = normalize(mul((float3x3)q.CommittedObjectToWorld3x4(), td.NormalObject));
-    if (dot(n, rayDir) > 0) n = -n;                                      // face the incoming ray
-    float3 origin = hit + n * 0.05;
+    float3 geometric;
+    float3 n = ShadingNormal(td, (float3x3)q.CommittedObjectToWorld3x4(), rayDir, geometric);   // smooth, facing the ray
+    float3 origin = hit + geometric * 0.05;
 
     float3 light = sky * AmbientStrength;
     float4 s = SunInfo[int2(0, 0)];
     float ndl = s.w > 0 ? saturate(dot(n, s.xyz)) : 0;
     if (ndl > 0 && Unoccluded(origin, s.xyz, 1000))
-        light += sky * SunStrength * ndl * float3(1.0, 0.93, 0.82);
+    {
+        // GI passes the sun's irradiance from the sky model as texel 2 (w = 1); elsewhere this reads 0.
+        float4 sunLight = SunInfo[int2(2, 0)];
+        light += (sunLight.w > 0.5 ? sunLight.rgb / 3.14159265 : sky * SunStrength * float3(1.0, 0.93, 0.82)) * ndl;
+    }
 
     for (uint i = 0; i < LightCount; i++)
     {

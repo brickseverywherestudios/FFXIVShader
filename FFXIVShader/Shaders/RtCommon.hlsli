@@ -1,6 +1,6 @@
-// Shared ray-tracing data and helpers for the captured world (layout: Render/WorldAccel.cs).
+// Shared ray-tracing data and helpers for the captured world (layout: Render/Scene/WorldAccel.cs).
 // Root signature slots: t0 = scene TLAS (root SRV), t5..t10 = the pools below, t13..t15 = the character
-// (root SRVs). The character (Render/CharacterScene.cs) is one instance with mask 0x04 whose
+// (root SRVs). The character (Render/Scene/CharacterScene.cs) is one instance with mask 0x04 whose
 // InstanceContributionToHitGroupIndex is CharacterFlag; its vertices are this frame's skinned world positions.
 
 struct GeomInfo { uint IndexOffset; uint VertexOffset; int Material; uint Pad; };
@@ -13,7 +13,7 @@ struct MaterialGpu
 
 RaytracingAccelerationStructure World : register(t0);
 StructuredBuffer<uint> PoolIndices : register(t5);       // model-local vertex indices, all models concatenated
-StructuredBuffer<float2> PoolUvs : register(t6);
+StructuredBuffer<float4> PoolUvs : register(t6);         // uv, smooth normal (octahedral; (2, 2) = none)
 StructuredBuffer<float3> PoolPositions : register(t7);   // model space
 StructuredBuffer<GeomInfo> Geoms : register(t8);         // one per mesh
 StructuredBuffer<MaterialGpu> Materials : register(t9);
@@ -36,8 +36,28 @@ struct TriangleData
 {
     float2 Uv;
     float3 NormalObject;   // geometric normal, model space (unnormalised winding as stored)
+    float3 ShadingObject;  // smooth normal (the model's vertex normals, interpolated), model space; 0 if none
     int Material;
 };
+
+float3 OctDecode(float2 e)
+{
+    float3 n = float3(e.x, e.y, 1 - abs(e.x) - abs(e.y));
+    if (n.z < 0) n.xy = (1 - abs(n.yx)) * float2(n.x >= 0 ? 1 : -1, n.y >= 0 ? 1 : -1);
+    return normalize(n);
+}
+
+// The normal to light a hit with: the smooth one, facing the side the ray came from (the geometric normal
+// decides the side), or the triangle's own where the model has none or they disagree badly.
+float3 ShadingNormal(TriangleData td, float3x3 toWorld, float3 rayDir, out float3 geometric)
+{
+    geometric = normalize(mul(toWorld, td.NormalObject));
+    if (dot(geometric, rayDir) > 0) geometric = -geometric;
+    if (dot(td.ShadingObject, td.ShadingObject) < 1e-6) return geometric;
+    float3 n = normalize(mul(toWorld, td.ShadingObject));
+    if (dot(n, geometric) < 0) n = -n;
+    return dot(n, geometric) > 0.2 ? n : geometric;
+}
 
 TriangleData FetchTriangle(TriangleRef t)
 {
@@ -48,6 +68,7 @@ TriangleData FetchTriangle(TriangleRef t)
         TriangleData cd;
         cd.Uv = 0;
         cd.NormalObject = cross(c1 - c0, c2 - c0);   // identity instance transform: already world space
+        cd.ShadingObject = 0;
         cd.Material = -2 - (int)t.GeomIndex;
         return cd;
     }
@@ -57,7 +78,11 @@ TriangleData FetchTriangle(TriangleRef t)
     uint i2 = PoolIndices[g.IndexOffset + t.Primitive * 3 + 2] + g.VertexOffset;
     float w0 = 1 - t.Bary.x - t.Bary.y;
     TriangleData d;
-    d.Uv = PoolUvs[i0] * w0 + PoolUvs[i1] * t.Bary.x + PoolUvs[i2] * t.Bary.y;
+    float4 u0 = PoolUvs[i0], u1 = PoolUvs[i1], u2 = PoolUvs[i2];
+    d.Uv = u0.xy * w0 + u1.xy * t.Bary.x + u2.xy * t.Bary.y;
+    d.ShadingObject = 0;
+    if (u0.z < 1.5 && u1.z < 1.5 && u2.z < 1.5)
+        d.ShadingObject = OctDecode(u0.zw) * w0 + OctDecode(u1.zw) * t.Bary.x + OctDecode(u2.zw) * t.Bary.y;
     float3 p0 = PoolPositions[i0], p1 = PoolPositions[i1], p2 = PoolPositions[i2];
     d.NormalObject = cross(p1 - p0, p2 - p0);
     d.Material = g.Material;

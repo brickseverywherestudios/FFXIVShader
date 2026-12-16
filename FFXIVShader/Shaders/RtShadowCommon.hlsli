@@ -1,6 +1,6 @@
-// Shared declarations for the ray-traced sun shadow passes (RtShadow*.hlsl). Layout: Render/RtShadowEffect.cs.
+// Shared declarations for the ray-traced sun shadow passes (RtShadow*.hlsl). Layout: Render/Effects/RtShadowEffect.cs.
 //   b0 Params (per frame)   b1 pass constants   t0 scene TLAS   t5..t10 world pools   t13..t15 character
-//   t1 camera distance (negative = character, from gBuffers[3])   t2 normals (gBuffers[4])   t3 the game's own mask
+//   t1 camera distance (negative = character, from the material type in gBuffers[0].a)   t2 normals (gBuffers[4])   t3 the game's own mask
 //   u0 raw   u1/u2 history (ping-pong: x = lit, y = distance)   u3/u4 filter ping-pong   u5 output (shared)
 
 #define RS "CBV(b0), RootConstants(num32BitConstants=4, b1), SRV(t0), " \

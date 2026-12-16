@@ -297,6 +297,9 @@ public sealed unsafe class Dx12Bridge : IDisposable
     /// <summary>The latest fence value issued (by either side); waiting for it waits for everything so far.</summary>
     public ulong LatestValue => fenceValue;
 
+    /// <summary>True when the GPU has passed <paramref name="value"/> (no waiting).</summary>
+    public bool IsDone(ulong value) => fence12 != null && fence12->GetCompletedValue() >= value;
+
     /// <summary>CPU wait until the GPU passed <paramref name="value"/>.</summary>
     public void WaitFor(ulong value) => WaitForValue(value);
 

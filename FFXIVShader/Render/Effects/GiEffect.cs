@@ -22,10 +22,9 @@ using RenderTargetManager = FFXIVClientStructs.FFXIV.Client.Graphics.Render.Rend
 namespace FFXIVShader.Render;
 
 /// <summary>
-/// Effect #5: ray-traced global illumination (DX12, against the captured world), applied to the HDR
+/// ray-traced global illumination (DX12, against the captured world), applied to the HDR
 /// scene before reflections, the atmosphere and the game's bloom. Per frame:
-///  1. DX11: camera distance (characters marked), sun direction, and copies of normals, albedo
-///     (gBuffers[2]) and the HDR scene into shared textures; signal.
+///  1. DX11: the shared per-pixel inputs (RtScene.GetFrameInputs), the sun, and a copy of the HDR scene; signal.
 ///  2. DX12: Gi.hlsl (one bounce ray per pixel: game colour + last frame's GI for on-screen hits = multi-
 ///     bounce; our shading for hidden hits; skylight for misses; plus AO) -> GiTemporal.hlsl (re-projected
 ///     history) -> GiFilter.hlsl x4 (edge-aware a-trous denoise); signal.
@@ -37,17 +36,20 @@ public sealed unsafe class GiEffect : IDisposable
     public GiSettings Settings;
     public string Status { get; private set; } = "Off.";
 
-    private readonly RayTestEffect rt;
+    private readonly RtScene rt;
     private readonly SunShadow sun;
     private readonly LightCapture lights;
-    private readonly FullscreenPass distancePass, sunPass, compositePass;
+    private readonly FullscreenPass sunPass, compositePass;
 
     private ID3D12RootSignature* rootSignature;
     private ID3D12PipelineState* tracePipeline, temporalPipeline, filterPipeline;
     private ID3D12DescriptorHeap* heap;
     private ID3D12Resource* paramsRing, lightsRing, stats;
     private byte* paramsMapped, lightsMapped;
-    private Dx12Bridge.SharedTexture? distanceTex, normalsTex, sceneTex, sunTex, albedoTex, outputTex;
+    private Dx12Bridge.SharedTexture? sceneTex, sunTex, outputTex, skyMapTex, lampVisTex;
+    private int inputsGeneration = -1;
+    /// <summary>The camera distances GI was traced with (last frame's, when the relight reads it).</summary>
+    private readonly OwnTexture giDistance = new(DXGI_FORMAT_R32_FLOAT);
     private readonly nint[] internalTex = new nint[7]; // raw, historyA, historyB, infoA, infoB, filterA, filterB
     private uint texWidth, texHeight;
 
@@ -79,11 +81,6 @@ public sealed unsafe class GiEffect : IDisposable
         public Vector4 Unused;
     }
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct DistanceParams { public float P11, P22, Near, Pad; }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct SunParams { public Vector4 InvView0, InvView1, InvView2, Valid; }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct CompositeParams { public float Strength, AoStrength; public int Additive; public float Pad1; }
@@ -104,6 +101,7 @@ SamplerState PointSamp : register(s0);
 cbuffer Params : register(b0) { float Strength; float AoStrength; int Additive; float Pad; };
 
 float Luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
+float3 Square(float3 c) { return c * c; }
 
 float3 AverageGi() { return max(AverageTex.Load(int3(0, 0, 0)).rgb, 1e-4); }
 
@@ -115,7 +113,7 @@ float4 PSMain(VsOut i) : SV_Target
     float ao = lerp(1, gi.a, AoStrength);
     if (Additive != 0)
     {
-        float3 albedo = pow(AlbedoTex.SampleLevel(PointSamp, i.uv, 0).rgb, 2.2);
+        float3 albedo = Square(AlbedoTex.SampleLevel(PointSamp, i.uv, 0).rgb);   // stored as its square root
         return float4(scene * ao + albedo * gi.rgb * Strength, 1);
     }
     float3 avg = AverageGi();
@@ -175,20 +173,21 @@ float4 PSMain(VsOut i) : SV_Target
 }";
 
     // GI's 2x1 sun texture: x=0 direction to the sun (world), x=1 the remembered sky colour (w = 1 if known).
+    // GI's 3x1 sun texture: [0] direction to the sun, [1] the remembered sky colour, [2] the sun's irradiance
+    // from the sky model (w = 1 if there), so hidden surfaces get the same sunlight as everything else.
     private const string GiSunHlsl = @"
-cbuffer Params : register(b0) { float4 InvView0; float4 InvView1; float4 InvView2; float4 Valid; };
-cbuffer SunData : register(b6) { float4 SunRows[32]; };
+cbuffer Params : register(b0) { float4 Sun; float4 SunLightOn; };   // ReflectionEffect.SunConstants()
 Texture2D<float4> SkyMemory : register(t0);
+Texture2D<float4> SunLightTex : register(t1);
 float4 PSMain(VsOut i) : SV_Target
 {
-    if (i.uv.x > 0.5)
+    if (i.uv.x > 2.0 / 3) return SunLightOn.x > 0.5 ? float4(SunLightTex.Load(int3(0, 0, 0)).rgb, 1) : 0;
+    if (i.uv.x > 1.0 / 3)
     {
         float3 sky = SkyMemory.Load(int3(0, 0, 0)).rgb;
         return float4(sky, dot(sky, 1) > 1e-6 ? 1 : 0);
     }
-    if (Valid.x < 0.5) return float4(0, 1, 0, 0);
-    float3 v = normalize(SunRows[1].xyz);
-    return float4(normalize(v.x * InvView0.xyz + v.y * InvView1.xyz + v.z * InvView2.xyz), 1);
+    return Sun.w > 0.5 ? Sun : float4(0, 1, 0, 0);
 }";
     private readonly FullscreenPass skyMemoryPass;
     private readonly OwnTexture skyMemory = new(DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -213,7 +212,7 @@ float4 PSMain(VsOut i) : SV_Target
     private const string RelightProbeHlsl = @"
 Texture2D<float4> Lighting : register(t0);    // copy of LightDiffuse
 Texture2D<float4> AlbedoTex : register(t1);   // gBuffers[2]
-Texture2D<float4> NormalTex : register(t2);   // gBuffers[4]
+Texture2D<float4> NormalTex : register(t2);   // gBuffers[0]: the normal-mapped surface direction the game lights with
 Texture2D<float> Mask : register(t3);         // Unk48: sun shadow mask (ours when RT shadows are on)
 Texture2D<float> Depth : register(t4);
 Texture2D<float4> SunTex : register(t5);      // 1x1: direction to the sun (world)
@@ -224,42 +223,64 @@ float Luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
 
 float3 SurfaceColour(float2 uv, float hasAlbedo)
 {
-    return hasAlbedo > 0.5 ? max(pow(AlbedoTex.SampleLevel(PointSamp, uv, 0).rgb, 2.2), 0.02) : 1;
+    float3 c = AlbedoTex.SampleLevel(PointSamp, uv, 0).rgb;     // stored as its square root
+    return hasAlbedo > 0.5 ? max(c * c, 0.02) : 1;
 }
 ";
 
     private const string RelightCalibHlsl = RelightProbeHlsl + @"
 Texture2D<float4> GiTex : register(t6);       // last frame's GI: rgb = average incoming light, a = open sky
+Texture2D<float2> LampVis : register(t7);     // last frame's lamp visibility (x) and our lamps' unshadowed luma (y)
+Texture2D<float4> Gb4Tex : register(t8);      // gBuffers[4]: a > 0 on glowing scenery
 cbuffer Params : register(b0) { float Reset; float GiValid; float HasAlbedo; float Pad; };
 
-bool Probe(float2 uv, out float3 E, out float3 x)
+// One screen sample for the fit: E = the game's light on a white surface; x = what it should depend on:
+// (1, n.y, sun mask x N.L, our lamps' light there, shadowed, by our formula). Glowing pixels are left out.
+bool Probe(float2 uv, out float3 E, out float4 x)
 {
     E = 0; x = 0;
     if (Depth.SampleLevel(PointSamp, uv, 0) <= 0) return false;                 // sky
     float3 a = SurfaceColour(uv, HasAlbedo);
     if (HasAlbedo > 0.5 && Luma(a) < 0.03) return false;                       // too dark to divide by
-    float3 n = normalize(NormalTex.SampleLevel(PointSamp, uv, 0).rgb * 2 - 1);
+    float4 nt = NormalTex.SampleLevel(PointSamp, uv, 0);
+    uint type = (uint)(nt.a * 255 + 0.5);
+    if (type >= 128 && type < 255 && Gb4Tex.SampleLevel(PointSamp, uv, 0).a > 0.004) return false;   // glows
+    float3 n = normalize(nt.rgb * 2 - 1);
     float ndl = saturate(dot(n, SunTex.Load(int3(0, 0, 0)).xyz));
     E = min(Lighting.SampleLevel(PointSamp, uv, 0).rgb / a, 50);
-    x = float3(1, n.y, Mask.SampleLevel(PointSamp, uv, 0) * ndl);
+    float2 lv = GiValid > 0.5 ? LampVis.SampleLevel(PointSamp, uv, 0) : 0;
+    x = float4(1, n.y, Mask.SampleLevel(PointSamp, uv, 0) * ndl, lv.x * lv.y);
     return true;
 }
 
-float3x3 Inverse(float3x3 m)
+// Solves M c = b for the four rgb coefficients (Gauss-Jordan; M is symmetric positive definite here).
+void Solve4(float4x4 M, float3 b[4], out float3 c[4])
 {
-    float3 c0 = cross(m[1], m[2]), c1 = cross(m[2], m[0]), c2 = cross(m[0], m[1]);
-    float det = dot(m[0], c0);
-    return transpose(float3x3(c0, c1, c2)) / (abs(det) > 1e-12 ? det : 1e-12);
+    [unroll] for (int k = 0; k < 4; k++)
+    {
+        float p = M[k][k];
+        p = abs(p) > 1e-12 ? p : 1e-12;
+        M[k] /= p; b[k] /= p;
+        [unroll] for (int r = 0; r < 4; r++)
+        {
+            if (r == k) continue;
+            float f = M[r][k];
+            M[r] -= f * M[k];
+            b[r] -= f * b[k];
+        }
+    }
+    c = b;
 }
 
 // Output 5x1, each blended over ~12 frames:
 //  x=0 A0, x=1 Ay (the game's ambient = A0 + Ay * n.y), x=2 S (the game's sun),
-//  x=3 the scene's average GI, x=4 open-sky light: GI on open, upward-facing surfaces (the sky's brightness).
+//  x=3 the scene's average GI, x=4 open-sky light: GI on open, upward-facing surfaces (the sky's brightness),
+//  x=5 lamp brightness match: r = the game's lamp light / our formula's (fitted with the rest), g = ours total.
 float4 PSMain(VsOut i) : SV_Target
 {
-    int which = (int)(i.uv.x * 5);
+    int which = (int)(i.uv.x * 6);
     float blend = Reset > 0.5 ? 1 : 0.08;
-    if (which >= 3)
+    if (which >= 3 && which <= 4)
     {
         if (GiValid < 0.5) return 0;
         float3 all = 0, open = 0; float n = 0, nOpen = 0;
@@ -278,26 +299,47 @@ float4 PSMain(VsOut i) : SV_Target
         return Reset > 0.5 && n > 0 ? float4(all / n, 1) : 0;                   // no open sky in view: keep
     }
 
-    float3x3 M = 0;
-    float3 b0 = 0, b1 = 0, b2 = 0;
-    float count = 0;
+    // Least-squares fit of the game's light: E = A0 + Ay * n.y + S * (sun mask x N.L). (Fitting our lamps as a
+    // 4th term was tried: the game's lamps fall off differently from our formula, so the fit put them all into the
+    // ambient. The 4th row is kept empty.)
+    float4x4 M = 0;
+    float3 b[4] = { float3(0, 0, 0), float3(0, 0, 0), float3(0, 0, 0), float3(0, 0, 0) };
+    float count = 0, ours = 0;
     [loop] for (int y = 0; y < 24; y++)
     [loop] for (int xx = 0; xx < 32; xx++)
     {
         float2 uv = (float2(xx, y) + 0.5) / float2(32, 24);
-        float3 E, x;
+        float3 E; float4 x;
         if (!Probe(uv, E, x)) continue;
-        M += float3x3(x * x.x, x * x.y, x * x.z);
-        b0 += x.x * E; b1 += x.y * E; b2 += x.z * E;
-        count += 1;
+        float4 f = float4(x.xyz, 0);
+        M += float4x4(f * f.x, f * f.y, f * f.z, f * f.w);
+        b[0] += f.x * E; b[1] += f.y * E; b[2] += f.z * E;
+        count += 1; ours += x.w;
     }
     if (count < 64) return 0;                                                  // too little to fit: keep the old
     M[1][1] += 0.02 * count;                                                   // a little regularisation
     M[2][2] += 0.02 * count;
-    float3x3 inv = Inverse(M);
-    if (which == 0) return float4(inv[0][0] * b0 + inv[0][1] * b1 + inv[0][2] * b2, blend);
-    if (which == 1) return float4(inv[1][0] * b0 + inv[1][1] * b1 + inv[1][2] * b2, blend);
-    return float4(max(inv[2][0] * b0 + inv[2][1] * b1 + inv[2][2] * b2, 0), blend);
+    M[3][3] += 0.02 * M[3][3] + 1e-4;
+    float3 c[4];
+    Solve4(M, b, c);
+    if (which == 5)
+    {
+        // The game's lamp light (what the fit leaves over) against our formula's (shadowed), as screen totals.
+        if (GiValid < 0.5 || ours < 0.5) return 0;                             // hardly any lamp light: keep the old
+        float game = 0;
+        [loop] for (int y3 = 0; y3 < 24; y3++)
+        [loop] for (int x3 = 0; x3 < 32; x3++)
+        {
+            float2 uv = (float2(x3, y3) + 0.5) / float2(32, 24);
+            float3 E; float4 x;
+            if (!Probe(uv, E, x)) continue;
+            game += Luma(max(E - max(c[0] + c[1] * x.y, 0) - max(c[2], 0) * x.z, 0));
+        }
+        return float4(max(game / ours, 0.001), ours, 0, Reset > 0.5 ? 1 : 0.1);
+    }
+    if (which == 0) return float4(c[0], blend);
+    if (which == 1) return float4(c[1], blend);
+    return float4(max(c[2], 0), blend);
 }";
 
     // Shared by the relight and the sun-shine pass: constants, calibration, our sun, world position.
@@ -312,13 +354,34 @@ cbuffer Params : register(b0)
     float SunGain; float AmbientGain; float AmbientColour; float HasAlbedo;
     float SunRatio; float LampGain; float Debug; float SunTint;
     float ShineGain; float RoughScale; float RoughChannel; float InvertRough;
+    float UsePt; float SeeThrough; float PtMoving; float PtPad;   // PtMoving: PtDiffuse is LAST frame's path-traced light (re-project)   // SeeThrough: lighting the see-through layer (hair edges, leaves)   // 1 = sun, sky and bounce light come from the path tracer (PtDiffuse)
+    float PhysicalSun; float3 PhysPad;   // 1 = the sun's light from the sky model (SunLightTex), as the path tracer
+    float4 CloudMap;             // the cloud shadow map: centre x, z, size, strength (0 = off)
+    float OurLamps; float IndoorFill; float ContrastMatch; float LampPad;   // 1 = lamps are ours (GI / path tracer); the game's only on glowing pixels
 };
+Texture2D<float4> SunLightTex : register(t10);   // 1x1: the sun's irradiance (VolumetricEffect)
+Texture2D<float> CloudMapTex : register(t11);    // cloud shadows seen from above (VolumetricEffect)
+
+// How much sunlight the clouds let through at a world position (1 = none in the way). Four soft taps (the map
+// is coarse: one value per 16 world units), and only CloudMap.w of the shadow (the weather's cloud shadow).
+float CloudShade(float3 pw)
+{
+    if (CloudMap.w <= 0) return 1;
+    float2 uv = (pw.xz - CloudMap.xy) / CloudMap.z + 0.5;
+    if (any(uv < 0) || any(uv > 1)) return 1;
+    float t = 1.0 / 512;
+    float T = (CloudMapTex.SampleLevel(LinearSamp, uv + float2(-t, -t), 0) + CloudMapTex.SampleLevel(LinearSamp, uv + float2(t, -t), 0) +
+               CloudMapTex.SampleLevel(LinearSamp, uv + float2(-t, t), 0) + CloudMapTex.SampleLevel(LinearSamp, uv + float2(t, t), 0)) * 0.25;
+    return lerp(1, T, CloudMap.w);
+}
 
 // Our sun at full strength (unshadowed, facing it), in the same units as diffuse light: SunRatio times
 // brighter than the open sky (clear day outdoors: about 5-8x). Colour from the game's time of day; dimmed
 // when the game itself has little sun (overcast, indoors).
 float3 OurSun()
 {
+    // Physical: the same sunlight as the path tracer and our sky (radiance of a white surface facing it = E / pi).
+    if (PhysicalSun > 0.5) return SunGain * SunLightTex.Load(int3(0, 0, 0)).rgb / 3.14159265;
     float3 A0 = Calib.Load(int3(0, 0, 0)).rgb;
     float3 Ay = Calib.Load(int3(1, 0, 0)).rgb;
     float3 S = Calib.Load(int3(2, 0, 0)).rgb;
@@ -342,6 +405,9 @@ float3 WorldPosition(float2 uv, float d)
     private const string RelightHlsl = RelightCommonHlsl + @"
 Texture2D<float4> GiTex : register(t7);       // last frame's GI (rgb = average incoming light, a = open sky)
 Texture2D<float> GiDist : register(t8);       // last frame's camera distance per pixel (characters negative)
+Texture2D<float4> PtDiffuse : register(t9);   // the path tracer's result (PathTracerEffect), same camera
+Texture2D<float4> Gb4Tex : register(t12);     // gBuffers[4]: on scenery with glow, rgb = glow colour and a > 0
+Texture2D<float2> LampVis : register(t13);    // last frame's lamp visibility (GI pass): x = 1 lamps unblocked
 
 float4 PSMain(VsOut i) : SV_Target
 {
@@ -349,9 +415,11 @@ float4 PSMain(VsOut i) : SV_Target
     float d = Depth.SampleLevel(PointSamp, i.uv, 0);
     if (d <= 0) return float4(game, 1);
     float3 a = SurfaceColour(i.uv, HasAlbedo);
-    float3 n = normalize(NormalTex.SampleLevel(PointSamp, i.uv, 0).rgb * 2 - 1);
+    float3 nRaw = NormalTex.SampleLevel(PointSamp, i.uv, 0).rgb * 2 - 1;
+    if (dot(nRaw, nRaw) < 0.04) return float4(game, 1);                     // nothing drawn here (see-through layer: grey)
+    float3 n = normalize(nRaw);
     float ndl = saturate(dot(n, SunTex.Load(int3(0, 0, 0)).xyz));
-    float m = Mask.SampleLevel(PointSamp, i.uv, 0);                          // our ray-traced sun shadow
+    float m = Mask.SampleLevel(PointSamp, i.uv, 0);                          // our ray-traced sun shadow (see-through: the game's)
     float3 A0 = Calib.Load(int3(0, 0, 0)).rgb;
     float3 Ay = Calib.Load(int3(1, 0, 0)).rgb;
     float3 S = Calib.Load(int3(2, 0, 0)).rgb;
@@ -362,34 +430,83 @@ float4 PSMain(VsOut i) : SV_Target
     float3 gameAmbient = min(max(A0 + Ay * n.y, 0), E);
     float3 gameSun = min(S * (m * ndl), E - gameAmbient);
     float3 lamps = max(E - gameAmbient - gameSun, 0);
-
-    float3 sun = OurSun() * (m * ndl);
-
-    // Our sky + bounce light: last frame's ray-traced GI at this surface (re-projected).
+    // Our sky + bounce light and lamp visibility: last frame's ray-traced GI at this surface (re-projected).
     float3 pw = WorldPosition(i.uv, d);
     float4 p1 = float4(pw, 1);
     float3 pv = float3(dot(p1, PrevViewX), dot(p1, PrevViewY), dot(p1, PrevViewZ));
     float3 gi = giAvg;
     bool ok = false;
+    float vis = 1;
+    float3 ptm = 0;
+    bool ptOk = false;
+    float open = 0;     // open sky over this surface (GI); 0 until known: the game's ambient fill stays
     if (GiValid > 0.5 && pv.z < -0.05)
     {
         float2 pn = float2(pv.x * P11, pv.y * P22) / -pv.z;
-        float2 puv = float2(pn.x * 0.5 + 0.5, 0.5 - pn.y * 0.5);
-        if (all(puv > 0) && all(puv < 1))
+        float2 puv0 = float2(pn.x * 0.5 + 0.5, 0.5 - pn.y * 0.5);
+        float expected = length(pw - PrevCamPos);
+        // Last frame's spot for this surface; if something else was there (it was just uncovered, e.g. behind a
+        // moving character), a nearby spot of the same surface: no bright fallback halo around moving things.
+        static const float2 offs[9] = { float2(0, 0), float2(1, 0), float2(-1, 0), float2(0, 1), float2(0, -1),
+                                        float2(0.7, 0.7), float2(-0.7, 0.7), float2(0.7, -0.7), float2(-0.7, -0.7) };
+        float2 texel = float2(ddx_fine(i.uv.x), ddy_fine(i.uv.y));
+        [loop] for (int k = 0; k < 17 && !ok; k++)
         {
-            float expected = length(pw - PrevCamPos);
+            float2 puv = puv0 + offs[k == 0 ? 0 : (k - 1) % 8 + 1] * texel * (k == 0 ? 0 : (k <= 8 ? 6 : 14));
+            if (!(all(puv > 0) && all(puv < 1))) continue;
             float prev = abs(GiDist.SampleLevel(PointSamp, puv, 0));
-            if (abs(prev - expected) < 0.04 * expected + 0.3)
+            // (The see-through layer has no GI of its own: it takes the solid surface's behind it, usually the
+            // same hair or leaves.)
+            if (SeeThrough > 0.5 || abs(prev - expected) < 0.04 * expected + 0.3)
             {
-                gi = GiTex.SampleLevel(PointSamp, puv, 0).rgb;
+                float4 g4 = GiTex.SampleLevel(PointSamp, puv, 0);
+                gi = g4.rgb;
+                open = saturate(g4.a);
+                vis = LampVis.SampleLevel(LinearSamp, puv, 0).x;
                 ok = true;
+                if (PtMoving > 0.5) { ptm = PtDiffuse.SampleLevel(PointSamp, puv, 0).rgb; ptOk = true; }
             }
         }
     }
-    float3 ambient = AmbientGain * max(lerp(Luma(gi).xxx, gi, AmbientColour), 0);
+    if (OurLamps > 0.5)
+    {
+        // The game's lamp light, darkened where our rays find the lamps blocked (shadows). Glowing surfaces
+        // (scenery writes its glow colour into gBuffers[4] with a > 0: findings.md) keep it unchanged.
+        uint type = (uint)(NormalTex.SampleLevel(PointSamp, i.uv, 0).a * 255 + 0.5);
+        bool glows = type >= 128 && type < 255 && Gb4Tex.SampleLevel(PointSamp, i.uv, 0).a > 0.004;
+        if (!glows) lamps *= saturate(vis);
+    }
+
+    // Under a roof (little open sky) the game's ambient is its stand-in for lamp light bounced around the room,
+    // which our lamp formula gets wrong (findings.md): keep it there as a floor under our sky + bounce light.
+    float3 gameFill = gameAmbient * (1 - smoothstep(0.05, 0.5, open)) * IndoorFill;
+
+    if (UsePt > 0.5)
+    {
+        // Path traced: sun, sky and every bounce, from the path tracer; the game's lamps on top (this phase).
+        float3 pt = PtDiffuse.SampleLevel(PointSamp, i.uv, 0).rgb;
+        float3 litPt = max(pt, gameFill) + LampGain * lamps;
+        if (Debug > 3.5) return float4(0, 0, 0.6, 1) * float4(a, 1);                  // blue: path traced
+        if (Debug > 2.5) litPt = LampGain * lamps;
+        else if (Debug > 0.5) litPt = pt;
+        return float4(lerp(game, a * litPt, Strength), 1);
+    }
+
+    float3 sun = OurSun() * (m * ndl) * CloudShade(pw);
+    // Contrast like the game's: its sun is several times stronger against its shade than our physical sky makes
+    // it (owner, 2026-12-15: 'flat' next to the game). Compare the two ratios (the calibration measures the game's
+    // sun S and its ambient on upward surfaces; ours: our sun and the sky light on open upward surfaces) and dim
+    // our sky + bounce light by the difference. Never brightens; no effect without sun (night, overcast).
+    float gameRatio = Luma(S) / max(Luma(max(A0 + Ay, 0)), 1e-4);
+    float ourRatio = Luma(OurSun()) / max(Luma(Calib.Load(int3(4, 0, 0)).rgb), 1e-4);
+    float contrastK = lerp(1, clamp(ourRatio / max(gameRatio, 1e-4), 0.25, 1), ContrastMatch);
+    float3 ambient = max(AmbientGain * contrastK * max(lerp(Luma(gi).xxx, gi, AmbientColour), 0), gameFill);
 
     float3 lit = sun + ambient + LampGain * lamps;
-    if (Debug > 3.5) return float4(ok ? float3(0, 0.6, 0) : float3(0.9, 0, 0), 1) * float4(a, 1);
+    // Moving camera with the path tracer on: its light from last frame, followed to here (Phase 3). Where there is
+    // none (just uncovered), the light above.
+    if (ptOk && Debug < 0.5) lit = max(ptm, gameFill) + LampGain * lamps;
+    if (Debug > 3.5) return float4(ptOk ? float3(0, 0, 0.6) : ok ? float3(0, 0.6, 0) : float3(0.9, 0, 0), 1) * float4(a, 1);
     if (Debug > 2.5) lit = LampGain * lamps;
     else if (Debug > 1.5) lit = sun;
     else if (Debug > 0.5) lit = ambient;
@@ -412,7 +529,8 @@ float4 PSMain(VsOut i) : SV_Target
     float3 L = SunTex.Load(int3(0, 0, 0)).xyz;
     float nl = saturate(dot(n, L));
     if (m <= 0 || nl <= 0) return 0;
-    float3 V = normalize(InvView3.xyz - WorldPosition(i.uv, d));
+    float3 pw = WorldPosition(i.uv, d);
+    float3 V = normalize(InvView3.xyz - pw);
     float nv = saturate(dot(n, V)) + 1e-4;
 
     float4 mp = MaterialParams.SampleLevel(PointSamp, i.uv, 0);
@@ -428,7 +546,7 @@ float4 PSMain(VsOut i) : SV_Target
     float D = a2 / (3.14159265 * dd * dd);
     float vis = 0.5 / (nl * sqrt(nv * nv * (1 - a2) + a2) + nv * sqrt(nl * nl * (1 - a2) + a2));
     float F = 0.04 + 0.96 * pow(1 - vh, 5);
-    float3 spec = OurSun() * (3.14159265 * D * vis * F * nl * m * ShineGain);
+    float3 spec = OurSun() * (3.14159265 * D * vis * F * nl * m * ShineGain) * CloudShade(pw);
     spec = min(spec, Luma(OurSun()) * 16);                                     // no fireflies on tiny highlights
     if (Debug > 0.5 && Debug < 4.5 && Debug != 2) return 0;                     // debug views other than the sun
     return float4(spec * Strength, 0);
@@ -436,6 +554,65 @@ float4 PSMain(VsOut i) : SV_Target
 
     [StructLayout(LayoutKind.Sequential)]
     private struct CalibParams { public float Reset, GiValid, HasAlbedo, Pad; }
+
+    /// <summary>How much brighter the game's lamps are than our lamp formula (measured on screen, see the relight
+    /// calibration's 6th texel): multiplies our lamps in bounced light (GI, path tracer) and their highlights, so
+    /// they match the game's. 1 until measured; kept while no lamp light is on screen.</summary>
+    public static float LampScale { get; private set; } = 0.12f;   // measured at a torch-lit camp at night
+    private ID3D11Texture2D* lampStaging;
+    private bool lampReadPending;
+    private bool lampMeasured;
+    private int lampReadCountdown;
+
+    private void ReadLampMatch()
+    {
+        D3DUtil.GetGameDevice(out var ctx, out var dev);
+        try
+        {
+            if (lampReadPending && lampStaging != null)
+            {
+                D3D11_MAPPED_SUBRESOURCE m;
+                if (ctx->Map((ID3D11Resource*)lampStaging, 0, D3D11_MAP.D3D11_MAP_READ, 0x100000 /* DO_NOT_WAIT */, &m).SUCCEEDED)
+                {
+                    var h = (Half*)m.pData;
+                    var ratio = (float)h[0];
+                    ctx->Unmap((ID3D11Resource*)lampStaging, 0);
+                    lampReadPending = false;
+                    // Only where lamps matter: in sunlight, what the game's fit leaves over is mostly fitting error,
+                    // which once pushed this to 4x (the moving picture went yellow). Measured values: 0.02-0.15.
+                    if ((float)h[1] > 0 && float.IsFinite(ratio) && ratio > 0 && SunState.Daylight < 0.3f)   // (alpha is not written: blend factor)
+                    {
+                        // Smoothed (the measurement wobbles ~20% between reads); the first one is taken as it is.
+                        var measured = Math.Clamp(ratio, 0.01f, 0.5f);
+                        var next = lampMeasured ? LampScale + (measured - LampScale) * 0.25f : measured;
+                        lampMeasured = true;
+                        if (Math.Abs(next - LampScale) > 0.25f * LampScale)
+                            Plugin.Log.Information($"Lamp brightness match: ours x{next:0.000} (our lamps' total {(float)h[1]:0.0})");
+                        LampScale = next;
+                    }
+                }
+                return;
+            }
+            if (--lampReadCountdown > 0) return;
+            lampReadCountdown = 20;
+            if (lampStaging == null)
+            {
+                var d = new D3D11_TEXTURE2D_DESC
+                {
+                    Width = 1, Height = 1, MipLevels = 1, ArraySize = 1, Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
+                    SampleDesc = new DXGI_SAMPLE_DESC(1, 0), Usage = D3D11_USAGE.D3D11_USAGE_STAGING,
+                    CPUAccessFlags = (uint)D3D11_CPU_ACCESS_FLAG.D3D11_CPU_ACCESS_READ,
+                };
+                ID3D11Texture2D* t;
+                if (dev->CreateTexture2D(&d, null, &t).FAILED) return;
+                lampStaging = t;
+            }
+            var box = new D3D11_BOX { left = 5, right = 6, top = 0, bottom = 1, front = 0, back = 1 };
+            ctx->CopySubresourceRegion((ID3D11Resource*)lampStaging, 0, 0, 0, 0, (ID3D11Resource*)calibTex.Texture, 0, &box);
+            lampReadPending = true;
+        }
+        finally { ctx->Release(); dev->Release(); }
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct RelightParams
@@ -447,9 +624,23 @@ float4 PSMain(VsOut i) : SV_Target
         public float SunGain, AmbientGain, AmbientColour, HasAlbedo;
         public float SunRatio, LampGain, Debug, SunTint;
         public float ShineGain, RoughScale, RoughChannel, InvertRough;
+        public float UsePt, SeeThrough, PtMoving, PtPad;
+        public float PhysicalSun; public Vector3 PhysPad;
+        public Vector4 CloudMap;
+        public float OurLamps, IndoorFill, ContrastMatch, LampPad;
     }
 
-    private readonly FullscreenPass relightSunPass, calibPass, relightPass, shinePass;
+    private readonly FullscreenPass relightSunPass, calibPass, relightPass, shinePass, ptSpecularPass;
+    /// <summary>The atmosphere: the sun's light, the sky map and the cloud shadow map (one sun for every effect).</summary>
+    public VolumetricEffect? Atmosphere;
+    /// <summary>The path tracer (Phase 1); its result replaces our sun, sky and bounce light when ready.</summary>
+    public PathTracerEffect? PathTraced;
+
+    // The path tracer's shine replaces the game's specular light (which includes its sun highlight).
+    private const string PtSpecularHlsl = @"
+Texture2D<float4> Src : register(t0);
+SamplerState PointSamp : register(s0);
+float4 PSMain(VsOut i) : SV_Target { return float4(Src.SampleLevel(PointSamp, i.uv, 0).rgb, 1); }";
     private static readonly int LightSpecularOffset = RenderInfo.OffsetOf("LightSpecular");
     /// <summary>Roughness channel/scale, shared with the reflections (set by the plugin).</summary>
     public ReflectionSettings? Roughness;
@@ -464,13 +655,74 @@ float4 PSMain(VsOut i) : SV_Target
     /// <summary>True while the relight replaces the GI composite (GI then only feeds it).</summary>
     private bool RelightOn => Settings.Relight;
 
+    // ---------------- The see-through layer (hair edges, tail fur, leaf cards) ----------------
+    // The game lights it separately (#52-56 into SemitransparentLightDiffuse, with its own shadow mask UnkC0) and
+    // composites it at #67, after the solid layer's composite (#57, the switch to Unk68). Relit right before #57 with
+    // the same constants as the solid layer this frame, its own G-buffers and depth, and the game's shadow mask.
+    private static readonly int SemiLightOffset = RenderInfo.OffsetOf("SemitransparentLightDiffuse");
+    private static readonly int SemiDepthOffset = RenderInfo.OffsetOf("UnkE8");
+    private static readonly int SemiMaskOffset = RenderInfo.OffsetOf("UnkC0");
+    private static readonly int[] SemiGb = { RenderInfo.OffsetOf("semitransparentGBuffers[0]"), RenderInfo.OffsetOf("semitransparentGBuffers[2]"), RenderInfo.OffsetOf("semitransparentGBuffers[4]") };
+    private readonly OwnTexture seeThroughCopy = new(DXGI_FORMAT_R11G11B10_FLOAT);
+    private RelightParams seeThroughParams;
+    private bool seeThroughPending;
+    public string SeeThroughStatus { get; private set; } = "Off.";
+
+    private void RelightSeeThrough(RenderTargetManager* rtm)
+    {
+        seeThroughPending = false;
+        if (!Settings.RelightSeeThrough) { SeeThroughStatus = "Off: the game's own light."; return; }
+        var light = RenderInfo.TextureAt(rtm, SemiLightOffset);
+        var depth = RenderInfo.TextureAt(rtm, SemiDepthOffset);
+        var mask = RenderInfo.TextureAt(rtm, SemiMaskOffset);
+        var normals = RenderInfo.TextureAt(rtm, SemiGb[0]);
+        var albedo = RenderInfo.TextureAt(rtm, SemiGb[1]);
+        var gb4 = RenderInfo.TextureAt(rtm, SemiGb[2]);
+        if (light == null || depth == null || mask == null || normals == null || albedo == null || light->D3D11Texture2D == null)
+        { SeeThroughStatus = "Skipped: a required texture is missing."; return; }
+        D3DUtil.GetGameDevice(out var ctx, out var dev);
+        try
+        {
+            if (!seeThroughCopy.Ensure(dev, light->ActualWidth, light->ActualHeight)) { SeeThroughStatus = "Could not create its texture."; return; }
+            ctx->CopyResource((ID3D11Resource*)seeThroughCopy.Texture, (ID3D11Resource*)light->D3D11Texture2D);
+        }
+        finally { ctx->Release(); dev->Release(); }
+
+        var rp = seeThroughParams;
+        rp.SeeThrough = 1;
+        rp.PtMoving = 0;          // (t9 is not bound for this layer)
+        rp.UsePt = 0;             // the path tracer has no see-through layer: GI light from the surface behind
+        var giOk = rp.GiValid > 0.5f && outputTex != null && giDistance.Srv != null;
+        var fallback = (nint)seeThroughCopy.Srv;
+        var sunLight = rp.PhysicalSun > 0.5f ? Atmosphere?.SunLight : null;
+        var cloudMap = sunLight != null ? Atmosphere!.CloudShadowMap : null;
+        Span<nint> inputs = stackalloc nint[]
+        {
+            fallback, FullscreenPass.Srv(albedo), FullscreenPass.Srv(normals), FullscreenPass.Srv(mask),
+            FullscreenPass.Srv(depth), (nint)relightSunTex.Srv, (nint)calibTex.Srv,
+            giOk ? (nint)outputTex!.View11.Srv : fallback, giOk ? (nint)giDistance.Srv : fallback,
+            fallback, sunLight != null ? (nint)sunLight.Srv : fallback,
+            cloudMap != null ? (nint)cloudMap.Srv : fallback,
+            gb4 != null ? FullscreenPass.Srv(gb4) : fallback,
+            giOk && lampVisTex != null ? (nint)lampVisTex.View11.Srv : fallback,
+        };
+        if (!giOk)
+        {
+            // No GI this frame (e.g. the path tracer is holding a still): keep the game's light on this layer.
+            SeeThroughStatus = "Waiting for GI (the game's light on hair edges until then).";
+            return;
+        }
+        if (!relightPass.Draw(light, inputs, &rp)) { SeeThroughStatus = "Relight pass: " + relightPass.Error; return; }
+        SeeThroughStatus = "Running: hair edges and leaves lit by our light.";
+    }
+
     private void Relight(RenderTargetManager* rtm)
     {
         var cam = RenderInfo.GetRenderCamera();
         var depth = rtm->DepthStencil;
         var lighting = RenderInfo.TextureAt(rtm, LightDiffuseOffset);
         var mask = RenderInfo.TextureAt(rtm, Unk48Offset);
-        var normals = rtm->GBuffers[4].Value;
+        var normals = rtm->GBuffers[0].Value;   // with bumps: what the game's own sun lighting uses
         var albedo = rtm->GBuffers[2].Value;
         if (cam == null || depth == null || lighting == null || mask == null || normals == null || albedo == null ||
             lighting->D3D11Texture2D == null) { RelightStatus = "Skipped: a required texture is missing."; return; }
@@ -478,33 +730,28 @@ float4 PSMain(VsOut i) : SV_Target
         var v = (Matrix4x4)cam->ViewMatrix;
         v.M14 = 0; v.M24 = 0; v.M34 = 0; v.M44 = 1;
         if (!Matrix4x4.Invert(v, out var inv)) return;
-        Span<nint> sunCbs = stackalloc nint[6];
-        if (!sun.TryGetBuffers(sunCbs)) { RelightStatus = "Waiting for the sun data."; return; }
+        if (!SunState.Valid || !SunState.Outdoors) { RelightStatus = "No outdoor sun (indoors?): the game's lighting."; return; }
 
         D3DUtil.GetGameDevice(out var ctx, out var dev);
         try
         {
             if (!lightingCopy.Ensure(dev, lighting->ActualWidth, lighting->ActualHeight) ||
-                !calibTex.Ensure(dev, 5, 1) || !relightSunTex.Ensure(dev, 1, 1))
+                !calibTex.Ensure(dev, 6, 1) || !relightSunTex.Ensure(dev, 1, 1))
             { RelightStatus = "Could not create the relight textures."; return; }
             ctx->CopyResource((ID3D11Resource*)lightingCopy.Texture, (ID3D11Resource*)lighting->D3D11Texture2D);
         }
         finally { ctx->Release(); dev->Release(); }
 
-        var sp = new SunParams
-        {
-            InvView0 = new Vector4(inv.M11, inv.M12, inv.M13, 0),
-            InvView1 = new Vector4(inv.M21, inv.M22, inv.M23, 0),
-            InvView2 = new Vector4(inv.M31, inv.M32, inv.M33, 0),
-            Valid = new Vector4(1, 0, 0, 0),
-        };
-        if (!relightSunPass.Draw(relightSunTex, ReadOnlySpan<nint>.Empty, &sp, sunCbs)) { RelightStatus = "Sun pass: " + relightSunPass.Error; return; }
+        var sp = ReflectionEffect.SunConstants();
+        if (!relightSunPass.Draw(relightSunTex, ReadOnlySpan<nint>.Empty, &sp)) { RelightStatus = "Sun pass: " + relightSunPass.Error; return; }
 
         var s = Settings;
         // Our GI from last frame is usable if it ran then, for the same world and without a camera jump.
-        var giValid = Settings.Enabled && framesSinceGi <= 1 && historyValid && outputTex != null && distanceTex != null &&
+        var giValid = Settings.Enabled && framesSinceGi <= 1 && historyValid && outputTex != null && giDistance.Srv != null &&
                       Vector3.Distance(new Vector3(inv.M41, inv.M42, inv.M43), prevCamPos) < 10f;
-        if (!giValid)
+        var usePt = PathTraced != null && PathTraced.ReadyFor(PathTracerEffect.ViewOf(cam)) && PathTraced.DiffuseSrv != 0;
+        var ptMoving = !usePt && giValid && PathTraced != null && PathTraced.MovingResultValid && PathTraced.DiffuseSrv != 0;
+        if (!giValid && !usePt)
         {
             // Our sky + bounce light comes from GI: until it has a frame, the game's lighting stays.
             calibValid = false;
@@ -516,10 +763,13 @@ float4 PSMain(VsOut i) : SV_Target
         Span<nint> calIn = stackalloc nint[]
         {
             (nint)lightingCopy.Srv, FullscreenPass.Srv(albedo), FullscreenPass.Srv(normals), FullscreenPass.Srv(mask),
-            FullscreenPass.Srv(depth), (nint)relightSunTex.Srv, giValid ? (nint)outputTex!.View11.Srv : 0,
+            FullscreenPass.Srv(depth), (nint)relightSunTex.Srv, giValid ? (nint)outputTex!.View11.Srv : (nint)lightingCopy.Srv,
+            giValid && lampVisTex != null ? (nint)lampVisTex.View11.Srv : (nint)lightingCopy.Srv,
+            rtm->GBuffers[4].Value != null ? FullscreenPass.Srv(rtm->GBuffers[4].Value) : (nint)lightingCopy.Srv,
         };
         if (!calibPass.Draw(calibTex, calIn, &cp)) { RelightStatus = "Calibration pass: " + calibPass.Error; return; }
         calibValid = true;
+        ReadLampMatch();
 
         var rp = new RelightParams
         {
@@ -538,46 +788,72 @@ float4 PSMain(VsOut i) : SV_Target
             ShineGain = Math.Max(0, s.Shine),
             RoughScale = Roughness?.RoughnessScale ?? 1, RoughChannel = Roughness?.RoughnessChannel ?? 1,
             InvertRough = Roughness?.InvertRoughness == true ? 1 : 0,
+            UsePt = usePt ? 1 : 0, PtMoving = ptMoving ? 1 : 0,
         };
+        var sunLight = s.PhysicalSun ? Atmosphere?.SunLight : null;
+        var cloudMap = sunLight != null ? Atmosphere!.CloudShadowMap : null;
+        rp.PhysicalSun = sunLight != null ? 1 : 0;
+        rp.OurLamps = s.OurLamps ? 1 : 0;
+        rp.IndoorFill = Math.Max(0, s.IndoorFill);
+        rp.ContrastMatch = Math.Clamp(s.MatchGameContrast, 0, 1);
+        if (cloudMap != null) rp.CloudMap = Atmosphere!.CloudMapParams;   // w = shadow strength, 0 when clouds are off
+        var sunLightSrv = sunLight != null ? (nint)sunLight.Srv : (nint)lightingCopy.Srv;
+        var cloudMapSrv = cloudMap != null ? (nint)cloudMap.Srv : (nint)lightingCopy.Srv;
         Span<nint> relIn = stackalloc nint[]
         {
             (nint)lightingCopy.Srv, FullscreenPass.Srv(albedo), FullscreenPass.Srv(normals), FullscreenPass.Srv(mask),
             FullscreenPass.Srv(depth), (nint)relightSunTex.Srv, (nint)calibTex.Srv,
-            giValid ? (nint)outputTex!.View11.Srv : 0, giValid ? (nint)distanceTex!.View11.Srv : 0,
+            giValid ? (nint)outputTex!.View11.Srv : (nint)lightingCopy.Srv, giValid ? (nint)giDistance.Srv : (nint)lightingCopy.Srv,
+            usePt || ptMoving ? PathTraced!.DiffuseSrv : (nint)lightingCopy.Srv, sunLightSrv, cloudMapSrv,
+            rtm->GBuffers[4].Value != null ? FullscreenPass.Srv(rtm->GBuffers[4].Value) : (nint)lightingCopy.Srv,
+            giValid && lampVisTex != null ? (nint)lampVisTex.View11.Srv : (nint)lightingCopy.Srv,
         };
         if (!relightPass.Draw(lighting, relIn, &rp)) { RelightStatus = "Relight pass: " + relightPass.Error; return; }
+        seeThroughParams = rp;
+        seeThroughPending = true;
         var specular = RenderInfo.TextureAt(rtm, LightSpecularOffset);
         var material = rtm->GBuffers[1].Value;
+        if (usePt && specular != null)
+        {
+            Span<nint> ptIn = stackalloc nint[] { PathTraced!.SpecularSrv };
+            var unused = Vector4.Zero;
+            if (!ptSpecularPass.Draw(specular, ptIn, &unused)) { RelightStatus = "Path traced shine: " + ptSpecularPass.Error; return; }
+            PathTraced.AppliedThisFrame = true;
+            RelightStatus = s.OurLamps ? $"Path traced (sun, sky, bounces) + the game's lamps with our shadows (ours x{LampScale:0.00} to match)." : "Path traced (sun, sky, bounces) + the game's lamps.";
+            return;
+        }
         if (s.Shine > 0 && specular != null && material != null)
         {
             Span<nint> shineIn = stackalloc nint[]
             {
                 (nint)lightingCopy.Srv, FullscreenPass.Srv(albedo), FullscreenPass.Srv(normals), FullscreenPass.Srv(mask), FullscreenPass.Srv(depth),
                 (nint)relightSunTex.Srv, (nint)calibTex.Srv, FullscreenPass.Srv(material),
+                (nint)lightingCopy.Srv, (nint)lightingCopy.Srv, sunLightSrv, cloudMapSrv,   // t8, t9 unused
             };
             if (!shinePass.Draw(specular, shineIn, &rp)) { RelightStatus = "Shine pass: " + shinePass.Error; return; }
         }
         RelightStatus = giValid
-            ? "Running: lit by our sun, ray-traced sky + bounce light, and the game's lamps."
+            ? ptMoving ? $"Running: path traced while moving (sun, sky, bounces) + the game's lamps with our shadows."
+              : $"Running: lit by our sun, ray-traced sky + bounce light, and the game's lamps (ours x{LampScale:0.00} to match)."
             : "Starting: waiting for the first GI frame.";
     }
 
 
-    public GiEffect(GiSettings settings, RayTestEffect rt, SunShadow sun, LightCapture lights)
+    public GiEffect(GiSettings settings, RtScene rt, SunShadow sun, LightCapture lights)
     {
         Settings = settings;
         this.rt = rt;
         this.sun = sun;
         this.lights = lights;
-        distancePass = new FullscreenPass("GI distance", ReflectionEffect.DistanceHlsl, sizeof(DistanceParams), FullscreenPass.WriteAll());
-        sunPass = new FullscreenPass("GI sun", GiSunHlsl, sizeof(SunParams), FullscreenPass.WriteAll());
+        sunPass = new FullscreenPass("GI sun", GiSunHlsl, 32, FullscreenPass.WriteAll());
         compositePass = new FullscreenPass("GI composite", CompositeHlsl, sizeof(CompositeParams), FullscreenPass.OverwriteRgb());
         averagePass = new FullscreenPass("GI average", AverageHlsl, 16, FullscreenPass.AlphaBlendRgb());
         skyMemoryPass = new FullscreenPass("GI sky memory", SkyMemoryHlsl, 16, FullscreenPass.AlphaBlendRgb());
-        relightSunPass = new FullscreenPass("Relight sun", ReflectionEffect.SunHlsl, sizeof(SunParams), FullscreenPass.WriteAll());
+        relightSunPass = new FullscreenPass("Relight sun", ReflectionEffect.SunHlsl, 16, FullscreenPass.WriteAll());
         calibPass = new FullscreenPass("Relight calibration", RelightCalibHlsl, sizeof(CalibParams), FullscreenPass.AlphaBlendRgb());
         relightPass = new FullscreenPass("Relight", RelightHlsl, sizeof(RelightParams), FullscreenPass.OverwriteRgb());
         shinePass = new FullscreenPass("Relight sun shine", ShineHlsl, sizeof(RelightParams), FullscreenPass.Add());
+        ptSpecularPass = new FullscreenPass("Path traced shine", PtSpecularHlsl, 16, FullscreenPass.OverwriteRgb());
     }
 
     /// <summary>Render thread, from the DoSetTargetCommand hook, BEFORE the game performs the switch.</summary>
@@ -605,6 +881,17 @@ float4 PSMain(VsOut i) : SV_Target
                 }
             }
         }
+        if (transparentSeen && seeThroughPending && target == (nint)RenderInfo.TextureAt(rtm, Unk68Offset))
+        {
+            try { RelightSeeThrough(rtm); }
+            catch (Exception e)
+            {
+                seeThroughPending = false;
+                Settings.RelightSeeThrough = false;
+                SeeThroughStatus = "Stopped after an error (switched off): " + e.Message;
+                Plugin.Log.Error(e, "See-through relight");
+            }
+        }
         if (!transparentSeen || target != (nint)RenderInfo.TextureAt(rtm, Unk260Offset)) return;
 
         done = true;
@@ -619,7 +906,7 @@ float4 PSMain(VsOut i) : SV_Target
 
     public void OnPresent()
     {
-        lightingSeen = transparentSeen = done = relightDone = false;
+        lightingSeen = transparentSeen = done = relightDone = seeThroughPending = false;
         if (framesSinceGi < 99) framesSinceGi++;
         if (!Settings.Enabled && !broken) { Status = "Off."; historyValid = false; }
         if ((!Settings.Enabled || !RelightOn) && !broken) { RelightStatus = "Off."; calibValid = false; }
@@ -642,14 +929,13 @@ float4 PSMain(VsOut i) : SV_Target
         var cam = RenderInfo.GetRenderCamera();
         var depth = rtm->DepthStencil;
         var scene = RenderInfo.TextureAt(rtm, Unk68Offset);
-        var normals = rtm->GBuffers[4].Value;
         var albedo = rtm->GBuffers[2].Value;
-        var materialData = rtm->GBuffers[3].Value;
-        if (cam == null || depth == null || scene == null || normals == null || albedo == null || materialData == null ||
-            scene->D3D11Texture2D == null) { Status = "Skipped: a required texture is missing."; return; }
+        var fi = rt.GetFrameInputs(rtm);
+        if (cam == null || depth == null || scene == null || albedo == null || fi == null || scene->D3D11Texture2D == null)
+        { Status = "Skipped: a required texture is missing."; return; }
         var w = scene->ActualWidth;
         var h = scene->ActualHeight;
-        EnsureTextures(bridge, w, h, Format(normals), Format(scene), Format(albedo));
+        EnsureTextures(bridge, w, h, Format(scene), fi);
 
         var v = (Matrix4x4)cam->ViewMatrix;
         v.M14 = 0; v.M24 = 0; v.M34 = 0; v.M44 = 1;
@@ -663,21 +949,11 @@ float4 PSMain(VsOut i) : SV_Target
         var valid = historyValid && historyWorld == world && Vector3.Distance(camPos, prevCamPos) < 10f;
 
         // 1. DX11 inputs.
-        var dp = new DistanceParams { P11 = cam->ProjectionMatrix.M11, P22 = cam->ProjectionMatrix.M22, Near = cam->NearPlane };
-        Span<nint> distIn = stackalloc nint[] { FullscreenPass.Srv(depth), FullscreenPass.Srv(materialData) };
-        if (!distancePass.Draw(distanceTex!.View11, distIn, &dp)) { Status = "Distance pass: " + distancePass.Error; return; }
-        Span<nint> sunCbs = stackalloc nint[6];
-        var sp = new SunParams
-        {
-            InvView0 = new Vector4(inv.M11, inv.M12, inv.M13, 0),
-            InvView1 = new Vector4(inv.M21, inv.M22, inv.M23, 0),
-            InvView2 = new Vector4(inv.M31, inv.M32, inv.M33, 0),
-            Valid = new Vector4(sun.TryGetBuffers(sunCbs) ? 1 : 0, 0, 0, 0),
-        };
+        var sp = ReflectionEffect.SunConstants();
         D3DUtil.GetGameDevice(out var skyCtx, out var skyDev);
         try
         {
-            if (!skyMemory.Ensure(skyDev, 1, 1)) { Status = "Could not create the sky memory texture."; return; }
+            if (!skyMemory.Ensure(skyDev, 1, 1) || !giDistance.Ensure(skyDev, w, h)) { Status = "Could not create the sky memory texture."; return; }
             if (!skyMemoryValid)
             {
                 var zero = stackalloc float[4];
@@ -686,15 +962,21 @@ float4 PSMain(VsOut i) : SV_Target
         }
         finally { skyCtx->Release(); skyDev->Release(); }
         var skyReset = new Vector4(skyMemoryValid ? 0 : 1, 0, 0, 0);
-        Span<nint> skyIn = stackalloc nint[] { FullscreenPass.Srv(scene), (nint)distanceTex.View11.Srv };
+        Span<nint> skyIn = stackalloc nint[] { FullscreenPass.Srv(scene), (nint)fi.Distance.View11.Srv };
         if (!skyMemoryPass.Draw(skyMemory, skyIn, &skyReset)) { Status = "Sky memory pass: " + skyMemoryPass.Error; return; }
         skyMemoryValid = true;
-        Span<nint> sunIn = stackalloc nint[] { (nint)skyMemory.Srv };
-        if (!sunPass.Draw(sunTex!.View11, sunIn, &sp, sp.Valid.X > 0 ? sunCbs : ReadOnlySpan<nint>.Empty))
-        { Status = "Sun pass: " + sunPass.Error; return; }
-        CopyInto(normalsTex!, normals);
+        var physicalSun = Settings.PhysicalSun ? Atmosphere?.SunLight : null;
+        var skyMap = Settings.PhysicalSun ? Atmosphere?.SkyEnvironment : null;
+        var sunPair = stackalloc Vector4[2] { sp, new Vector4(physicalSun != null ? 1 : 0, 0, 0, 0) };
+        Span<nint> sunIn = stackalloc nint[] { (nint)skyMemory.Srv, physicalSun != null ? (nint)physicalSun.Srv : (nint)skyMemory.Srv };
+        if (!sunPass.Draw(sunTex!.View11, sunIn, sunPair)) { Status = "Sun pass: " + sunPass.Error; return; }
+        if (skyMap != null)
+        {
+            D3DUtil.GetGameDevice(out var mctx, out var mdev);
+            try { mctx->CopyResource((ID3D11Resource*)skyMapTex!.View11.Texture, (ID3D11Resource*)skyMap.Texture); }
+            finally { mctx->Release(); mdev->Release(); }
+        }
         CopyInto(sceneTex!, scene);
-        CopyInto(albedoTex!, albedo);
         var ready = bridge.SignalFromDx11();
 
         // 2. DX12: trace, accumulate, denoise.
@@ -711,15 +993,15 @@ float4 PSMain(VsOut i) : SV_Target
             PrevCamPos = prevCamPos, HistoryValid = valid ? 1u : 0,
             SunStrength = Math.Max(0, s.SunStrength), AmbientStrength = Math.Max(0, s.AmbientStrength),
             SkyBrightness = Math.Max(0, s.SkyBrightness),
-            LocalLightStrength = Math.Max(0, s.LocalLightStrength), EmissiveStrength = Math.Max(0, s.EmissiveStrength),
+            LocalLightStrength = Math.Max(0, s.LocalLightStrength) * LampScale, EmissiveStrength = Math.Max(0, s.EmissiveStrength),
             // With the relight, the game's colour at a hit already contains our bounce light (multi-bounce for free).
             Feedback = RelightOn ? 0 : Math.Clamp(s.Feedback, 0, 0.95f),
-            Flags = s.LightShadows ? 4u : 0,
+            Flags = (s.LightShadows ? 4u : 0) | (skyMap != null ? 16u : 0) | (RelightOn && s.OurLamps ? 32u : 0),
             Frame = frame,
             MaxHistory = PhotoMode.History(Math.Clamp(s.MaxHistory, 1, 256), 1024),
             AoRadius = Math.Max(0.05f, s.AoRadius),
             MaxDistance = Math.Max(10, s.MaxDistance),
-            Unused = new Vector4(Math.Clamp(s.RaysPerPixel, 1, 8), 0, 0, 0),   // rays per pixel
+            Unused = new Vector4(PathTraced?.MovingResultValid == true ? 1 : Math.Clamp(s.RaysPerPixel, 1, 8), 0, 0, 0),   // rays per pixel (1 while the path tracer lights the picture: GI is then only the fallback)
         };
         var list = bridge.Begin();
         var slot = bridge.CurrentSlot;
@@ -770,6 +1052,7 @@ float4 PSMain(VsOut i) : SV_Target
 
         // 3. DX11: wait for the GPU work, then light the scene.
         bridge.WaitInDx11(finished);
+        CopyDistance(fi);   // the next frame's relight re-projects with these
         if (RelightOn)
         {
             // GI only feeds the relight (next frame, inside the game's lighting): no composite here.
@@ -790,10 +1073,10 @@ float4 PSMain(VsOut i) : SV_Target
         }
         finally { actx->Release(); adev->Release(); }
         var reset = new Vector4(averageValid && valid ? 0 : 1, 0, 0, 0);
-        Span<nint> avgIn = stackalloc nint[] { (nint)outputTex!.View11.Srv, (nint)distanceTex!.View11.Srv };
+        Span<nint> avgIn = stackalloc nint[] { (nint)outputTex!.View11.Srv, (nint)fi.Distance.View11.Srv };
         if (!averagePass.Draw(averageTex, avgIn, &reset)) { Status = "Average pass: " + averagePass.Error; return; }
         averageValid = true;
-        Span<nint> compIn = stackalloc nint[] { (nint)outputTex!.View11.Srv, (nint)sceneTex!.View11.Srv, FullscreenPass.Srv(albedo), (nint)distanceTex.View11.Srv, (nint)averageTex.Srv };
+        Span<nint> compIn = stackalloc nint[] { (nint)outputTex!.View11.Srv, (nint)sceneTex!.View11.Srv, FullscreenPass.Srv(albedo), (nint)fi.Distance.View11.Srv, (nint)averageTex.Srv };
         if (!compositePass.Draw(scene, compIn, &cp)) { Status = "Composite pass: " + compositePass.Error; return; }
 
         FinishFrame(world, viewX, viewY, viewZ, camPos);
@@ -815,6 +1098,13 @@ float4 PSMain(VsOut i) : SV_Target
         D3D11_TEXTURE2D_DESC d;
         ((ID3D11Texture2D*)tex->D3D11Texture2D)->GetDesc(&d);
         return d.Format;
+    }
+
+    private void CopyDistance(RtScene.FrameInputs fi)
+    {
+        D3DUtil.GetGameDevice(out var ctx, out var dev);
+        try { ctx->CopyResource((ID3D11Resource*)giDistance.Texture, (ID3D11Resource*)fi.Distance.View11.Texture); }
+        finally { ctx->Release(); dev->Release(); }
     }
 
     private static void CopyInto(Dx12Bridge.SharedTexture dst, GameTexture* src)
@@ -849,7 +1139,7 @@ float4 PSMain(VsOut i) : SV_Target
 
         var heapDesc = new D3D12_DESCRIPTOR_HEAP_DESC
         {
-            Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors = 13, Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors = 15, Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
         };
         ID3D12DescriptorHeap* hp;
         Check(device->CreateDescriptorHeap(&heapDesc, __uuidof<ID3D12DescriptorHeap>(), (void**)&hp), "CreateDescriptorHeap(GI)");
@@ -880,41 +1170,36 @@ float4 PSMain(VsOut i) : SV_Target
         }
     }
 
-    private void EnsureTextures(Dx12Bridge bridge, uint w, uint h, DXGI_FORMAT normalsFormat, DXGI_FORMAT sceneFormat, DXGI_FORMAT albedoFormat)
+    private void EnsureTextures(Dx12Bridge bridge, uint w, uint h, DXGI_FORMAT sceneFormat, RtScene.FrameInputs fi)
     {
-        if (outputTex != null && texWidth == w && texHeight == h && normalsTex!.Format == normalsFormat &&
-            sceneTex!.Format == sceneFormat && albedoTex!.Format == albedoFormat) return;
+        if (outputTex != null && texWidth == w && texHeight == h && sceneTex!.Format == sceneFormat &&
+            inputsGeneration == fi.Generation) return;
         bridge.WaitIdle();
         ReleaseTextures();
         historyValid = false;
         texWidth = w;
         texHeight = h;
+        inputsGeneration = fi.Generation;
 
-        distanceTex = bridge.CreateSharedTexture(w, h, DXGI_FORMAT_R32_FLOAT, dx12Writes: false);
-        normalsTex = bridge.CreateSharedTexture(w, h, normalsFormat, dx12Writes: false);
         sceneTex = bridge.CreateSharedTexture(w, h, sceneFormat, dx12Writes: false);
-        sunTex = bridge.CreateSharedTexture(2, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, dx12Writes: false);
-        albedoTex = bridge.CreateSharedTexture(w, h, albedoFormat, dx12Writes: false);
+        sunTex = bridge.CreateSharedTexture(3, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, dx12Writes: false);
+        skyMapTex = bridge.CreateSharedTexture(128, 64, DXGI_FORMAT_R16G16B16A16_FLOAT, dx12Writes: false);
         outputTex = bridge.CreateSharedTexture(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, dx12Writes: true);
+        lampVisTex = bridge.CreateSharedTexture(w, h, DXGI_FORMAT_R16G16_FLOAT, dx12Writes: true);
         var formats = new[]
         {
             DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT,
-            DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT,
+            DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT,
         };
         for (var i = 0; i < internalTex.Length; i++) internalTex[i] = (nint)bridge.CreateTexture(w, h, formats[i]);
 
-        // Descriptors: t1..t4, t12, then u0..u7 (u0..u6 internal, u7 the shared output).
+        // Descriptors: t1..t4, t12, t16 (sky map), then u0..u7 (u0..u6 internal, u7 the shared output).
         var device = bridge.Device;
         var step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         var cpu = heap->GetCPUDescriptorHandleForHeapStart();
-        foreach (var t in new[] { distanceTex, normalsTex, sceneTex, sunTex, albedoTex })
+        foreach (var t in new[] { fi.Distance, fi.Normals, sceneTex, sunTex, fi.Albedo, skyMapTex })
         {
-            var srv = new D3D12_SHADER_RESOURCE_VIEW_DESC
-            {
-                Format = t.Format, ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
-                Shader4ComponentMapping = 0x1688, // D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
-            };
-            srv.Texture2D.MipLevels = 1;
+            var srv = RtScene.SrvDesc(t);
             device->CreateShaderResourceView(t.Resource12, &srv, cpu);
             cpu.ptr += step;
         }
@@ -926,12 +1211,15 @@ float4 PSMain(VsOut i) : SV_Target
         }
         var outUav = new D3D12_UNORDERED_ACCESS_VIEW_DESC { Format = DXGI_FORMAT_R16G16B16A16_FLOAT, ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D };
         device->CreateUnorderedAccessView(outputTex.Resource12, null, &outUav, cpu);
+        cpu.ptr += step;
+        var visUav = new D3D12_UNORDERED_ACCESS_VIEW_DESC { Format = DXGI_FORMAT_R16G16_FLOAT, ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D };
+        device->CreateUnorderedAccessView(lampVisTex.Resource12, null, &visUav, cpu);
     }
 
     private void ReleaseTextures()
     {
-        foreach (var t in new[] { distanceTex, normalsTex, sceneTex, sunTex, albedoTex, outputTex }) t?.Dispose();
-        distanceTex = normalsTex = sceneTex = sunTex = albedoTex = outputTex = null;
+        foreach (var t in new[] { sceneTex, sunTex, outputTex, skyMapTex, lampVisTex }) t?.Dispose();
+        sceneTex = sunTex = outputTex = skyMapTex = lampVisTex = null;
         for (var i = 0; i < internalTex.Length; i++)
         {
             if (internalTex[i] != 0) ((ID3D12Resource*)internalTex[i])->Release();
@@ -956,7 +1244,7 @@ float4 PSMain(VsOut i) : SV_Target
         D3DUtil.Release(ref paramsRing);
         D3DUtil.Release(ref lightsRing);
         D3DUtil.Release(ref stats);
-        distancePass.Dispose();
+        giDistance.Dispose();
         sunPass.Dispose();
         compositePass.Dispose();
         averagePass.Dispose();
@@ -967,8 +1255,11 @@ float4 PSMain(VsOut i) : SV_Target
         calibPass.Dispose();
         relightPass.Dispose();
         shinePass.Dispose();
+        ptSpecularPass.Dispose();
         lightingCopy.Dispose();
         calibTex.Dispose();
+        seeThroughCopy.Dispose();
+        D3DUtil.Release(ref lampStaging);
         relightSunTex.Dispose();
     }
 }

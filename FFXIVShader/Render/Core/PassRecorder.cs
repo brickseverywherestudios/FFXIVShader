@@ -19,21 +19,18 @@ namespace FFXIVShader.Render;
 ///    where tonemapping happens, and where UI drawing starts: our future injection point.
 ///  - SwapChain.Present: end of frame, used to bracket the recording.
 ///
-/// Nothing is drawn or changed: every detour calls the original function unchanged.
+/// The plugin's effects run from BeforeSetTarget and BeforePresent; every detour then calls the original.
 /// </summary>
 public sealed unsafe class PassRecorder : IDisposable
 {
     private delegate void DoSetTargetDelegate(ImmediateContext* ctx, RenderCommandSetTarget* cmd);
-    private delegate void DoClearDelegate(ImmediateContext* ctx, void* cmd);
     private delegate void PresentDelegate(SwapChain* swapChain);
 
     private readonly Hook<DoSetTargetDelegate>? setTargetHook;
-    private readonly Hook<DoClearDelegate>? clearHook;
     private readonly Hook<PresentDelegate>? presentHook;
     // The originals, kept from creation: while the plugin unloads, the render thread can still be inside a
     // detour after the hook object is disposed, and Hook.Original then throws (that crashed the game once).
     private readonly DoSetTargetDelegate? setTargetOriginal;
-    private readonly DoClearDelegate? clearOriginal;
     private readonly PresentDelegate? presentOriginal;
     private int inFlight;
     private volatile bool stopping;
@@ -52,9 +49,8 @@ public sealed unsafe class PassRecorder : IDisposable
     private int eventIndex;
 
     // Live counters, shown in the debug window to prove the hooks fire.
-    private int setTargetsThisFrame, clearsThisFrame;
+    private int setTargetsThisFrame;
     public int SetTargetsLastFrame { get; private set; }
-    public int ClearsLastFrame { get; private set; }
     public long FramesSeen { get; private set; }
     public int RenderThreadId { get; private set; }
 
@@ -77,14 +73,11 @@ public sealed unsafe class PassRecorder : IDisposable
 
         setTargetHook = TryHook<DoSetTargetDelegate>("ImmediateContext.DoSetTargetCommand",
             ImmediateContext.Addresses.DoSetTargetCommand.Value, SetTargetDetour, status);
-        clearHook = TryHook<DoClearDelegate>("ImmediateContext.DoClearCommand",
-            ImmediateContext.Addresses.DoClearCommand.Value, ClearDetour, status);
         presentHook = TryHook<PresentDelegate>("SwapChain.Present",
             SwapChain.Addresses.Present.Value, PresentDetour, status);
 
         HookStatus = string.Join(", ", status);
         setTargetOriginal = setTargetHook?.Original;
-        clearOriginal = clearHook?.Original;
         presentOriginal = presentHook?.Original;
     }
 
@@ -150,14 +143,6 @@ public sealed unsafe class PassRecorder : IDisposable
         catch (Exception e) { Plugin.Log.Error(e, "BeforeSetTarget callback"); }
     }
 
-    private void ClearDetour(ImmediateContext* ctx, void* cmd)
-    {
-        clearsThisFrame++;
-        if (state == State.Recording)
-            events.Add($"#{eventIndex++,4}   Clear");
-        clearOriginal!(ctx, cmd);
-    }
-
     private void PresentDetour(SwapChain* swapChain)
     {
         Interlocked.Increment(ref inFlight);
@@ -179,8 +164,7 @@ public sealed unsafe class PassRecorder : IDisposable
             FramesSeen++;
             RenderThreadId = Environment.CurrentManagedThreadId;
             SetTargetsLastFrame = setTargetsThisFrame;
-            ClearsLastFrame = clearsThisFrame;
-            setTargetsThisFrame = clearsThisFrame = 0;
+            setTargetsThisFrame = 0;
 
             if (state == State.Recording)
             {
@@ -339,12 +323,10 @@ public sealed unsafe class PassRecorder : IDisposable
         // plugin's effects (which those calls use) are freed.
         stopping = true;
         presentHook?.Disable();
-        clearHook?.Disable();
         setTargetHook?.Disable();
         var until = Environment.TickCount64 + 2000;
         while (Volatile.Read(ref inFlight) > 0 && Environment.TickCount64 < until) Thread.Sleep(1);
         presentHook?.Dispose();
-        clearHook?.Dispose();
         setTargetHook?.Dispose();
     }
 }

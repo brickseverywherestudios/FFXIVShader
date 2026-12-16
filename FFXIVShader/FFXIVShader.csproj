@@ -6,7 +6,7 @@
     <Author>brickseverywherestudios</Author>
     <Name>FFXIV Shader</Name>
     <Punchline>World-space shader effects injected into the game's own frame, before the UI.</Punchline>
-    <Description>Experimental. Milestone 1: render-pipeline reconnaissance (render targets, camera, pass order).</Description>
+    <Description>Experimental. Ray-traced shadows, bounce light and reflections, a physical sky with clouds that follow the weather, and a cinematic camera. Needs a graphics card with ray tracing.</Description>
     <RepoUrl>https://github.com/brickseverywherestudios/FFXIVShader</RepoUrl>
     <Tags>graphics;shader;experimental</Tags>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>

@@ -4,7 +4,7 @@ using System.Numerics;
 namespace FFXIVShader;
 
 /// <summary>
-/// Atmosphere settings: light shafts, aerial-perspective haze, sun/shade relighting and bloom.
+/// Atmosphere settings: sky, clouds, light shafts and aerial-perspective haze.
 /// Saved in the configuration. Brightness values are relative to the scene's average brightness,
 /// so they hold up from day to night.
 /// </summary>
@@ -40,27 +40,24 @@ public class VolumetricSettings
     /// <summary>Quality: shadow samples per ray.</summary>
     public int Steps = 32;
 
-    // --- Sun / shade relighting ---
-    public float RelightStrength = 0.8f;
-    /// <summary>Extra brightness where the sun hits.</summary>
-    public float SunBoost = 0.6f;
-    public Vector3 SunTint = new(1.0f, 0.86f, 0.68f);
-    public Vector3 ShadowTint = new(0.72f, 0.8f, 1.05f);
-
-    // --- Bloom ---
-    public float BloomIntensity = 0.35f;
-    /// <summary>Bloom spread (upsampling filter radius).</summary>
-    public float BloomRadius = 1.0f;
-
     // --- Sky ---
     /// <summary>Replace the game's daytime sky with a physical sky (matched to the game's brightness).</summary>
     public bool SkyEnabled = true;
     /// <summary>0 = the game's sky, 1 = ours.</summary>
     public float SkyMix = 0.85f;
     public float SunDisk = 1.0f;
+    /// <summary>Last measured sky calibration (the game's average sky colour; our sky -> the game's units), so a
+    /// restart with no sky in view doesn't start from nothing. Kept up to date automatically.</summary>
+    public Vector3 LastSkyColour;
+    public Vector3 LastSkyToGame;
 
     // --- Volumetric clouds ---
     public bool CloudsEnabled = true;
+    /// <summary>Coverage, thickness, depth and ground shadows come from the game's weather (Render/Scene/WeatherClouds.cs).</summary>
+    public bool CloudsFollowWeather = true;
+    /// <summary>With CloudsFollowWeather: more or less cloud than the weather's normal amount (1 = normal).</summary>
+    public float CloudAmount = 1f;
+    // CloudCoverage, CloudDensity, CloudThickness and CloudShadow are used only when CloudsFollowWeather is off.
     /// <summary>How much of the sky is covered (0 = clear, 1 = overcast).</summary>
     public float CloudCoverage = 0.5f;
     /// <summary>Thickness (extinction per world unit) inside a cloud.</summary>
@@ -90,9 +87,6 @@ public class VolumetricSettings
 
     // --- Shadow lookup ---
     public float ShadowBias = 0.0005f;
-    // FlipSliceV / CompareGreater: obsolete (the mapping is now decoded from the game shader), kept so old configs load.
-    public bool FlipSliceV = false;
-    public bool CompareGreater = false;
 
     public VolumetricSettings Clone() => (VolumetricSettings)MemberwiseClone();
 
@@ -103,15 +97,11 @@ public class VolumetricSettings
         {
             Enabled = true, Density = 0.02f, HeightFalloff = 0.04f, HeightOffset = 2f, Anisotropy = 0.6f,
             Intensity = 1.0f, Color = new(1.0f, 0.88f, 0.75f), AmbientIntensity = 1.1f, AmbientColor = new(0.7f, 0.76f, 0.9f),
-            RelightStrength = 0.6f, SunBoost = 0.35f, SunTint = new(1.0f, 0.93f, 0.85f), ShadowTint = new(0.8f, 0.85f, 1.0f),
-            BloomIntensity = 0.3f,
         }),
         ("Clear & crisp", new VolumetricSettings
         {
             Enabled = true, Density = 0.0015f, HeightFalloff = 0.006f, Anisotropy = 0.8f, Intensity = 2.0f,
             Color = new(1.0f, 0.9f, 0.78f), AmbientIntensity = 0.6f, AmbientColor = new(0.5f, 0.65f, 1.0f),
-            RelightStrength = 0.9f, SunBoost = 0.8f, SunTint = new(1.0f, 0.92f, 0.8f), ShadowTint = new(0.68f, 0.78f, 1.08f),
-            BloomIntensity = 0.2f,
         }),
     };
 }
