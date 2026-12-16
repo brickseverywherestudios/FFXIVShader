@@ -35,6 +35,7 @@ public sealed class Plugin : IDalamudPlugin
     public RtScene Scene { get; }
     public WorldCheckView WorldCheck { get; }
     public MaterialView Materials { get; }
+    public RendererTests Tests { get; }
     public ReflectionEffect Reflection { get; }
     public GiEffect Gi { get; }
     public PathTracerEffect PathTracer { get; }
@@ -73,12 +74,16 @@ public sealed class Plugin : IDalamudPlugin
         RtShadows.PathTraced = PathTracer;
         WorldCheck = new WorldCheckView(Scene);
         Materials = new MaterialView();
+        Tests = new RendererTests(Path.Combine(PluginInterface.GetPluginConfigDirectory(), "captures"), Scene,
+                                  Path.Combine(PluginInterface.GetPluginConfigDirectory(), "nvidia"));
         PhotoMode.Enabled = Configuration.PhotoMode;
         RenderInfo.UseCameraSnapshot = Configuration.CameraSnapshot;
         unsafe
         {
             Recorder.BeforeSetTarget = cmd =>
             {
+                Tests.OnSetTarget(cmd);
+                if (Tests.Active) return;                   // a test shows the game alone
                 if (!Configuration.MasterEnabled) return;   // master switch off: the game's own picture
                 CharacterDump.OnSetTarget(cmd);
                 RtShadows.OnSetTarget(cmd);    // as lighting starts: our shadows become the game's shadow mask
@@ -103,6 +108,7 @@ public sealed class Plugin : IDalamudPlugin
             ToneMap.OnPresent();
             WorldCheck.OnPresent();
             Materials.OnPresent();
+            Tests.OnPresent();
             Scene.OnPresent();
             SunState.Update(Volumetric.Sun.CascadesLastFrame);   // after Volumetric counted this frame's cascades
             Viewer.Render();
@@ -153,6 +159,7 @@ public sealed class Plugin : IDalamudPlugin
         // sun data (Sun) that GI and reflections read.
         WorldCheck.Dispose();
         Materials.Dispose();
+        Tests.Dispose();
         Gi.Dispose();
         PathTracer.Dispose();
         RtShadows.Dispose();
@@ -183,6 +190,7 @@ public sealed class Plugin : IDalamudPlugin
         Reflection.OnFrameworkUpdate(ClientState.TerritoryType, Configuration.Reflections.Enabled || Configuration.Gi.Enabled || Configuration.RtShadows.Enabled || Configuration.PathTracer.Enabled);
         Scene.Capture.OnFrameworkUpdate();
         NearbyCharacters.OnFrameworkUpdate(ObjectTable);
+        Tests.OnFrameworkUpdate();
     }
 
     /// <summary>Distance from the camera to the player's chest: what the cinematic camera focuses on.</summary>
@@ -205,6 +213,18 @@ public sealed class Plugin : IDalamudPlugin
         var a = args.Trim();
         if (a.Equals("capture", System.StringComparison.OrdinalIgnoreCase))
             Recorder.Arm();
+        else if (a.Equals("cut", System.StringComparison.OrdinalIgnoreCase))
+        {
+            // Milestone 1 test (docs/renderer-plan.md): solid surfaces magenta, to see what the game draws after us.
+            var result = Tests.SetCut(Tests.CutPoint == 0 ? 2 : 0);
+            ChatGui.Print($"FFXIV Shader cut test: {(Tests.CutPoint != 0 ? "on (type it again to switch off)" : "off. " + result)}");
+        }
+        else if (a.Equals("rr", System.StringComparison.OrdinalIgnoreCase))
+        {
+            var next = (Tests.Reconstruction.Mode + 1) % 3;
+            Tests.SetReconstruction(next);
+            ChatGui.Print("FFXIV Shader NVIDIA test: " + (next == 0 ? "off." : next == 1 ? "the picture ruined with grain (type it again to repair it)." : "repaired (type it again to switch off)."));
+        }
         else if (a.Equals("toggle", System.StringComparison.OrdinalIgnoreCase) || a.Equals("on", System.StringComparison.OrdinalIgnoreCase) ||
                  a.Equals("off", System.StringComparison.OrdinalIgnoreCase))
         {
