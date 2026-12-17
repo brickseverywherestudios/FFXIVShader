@@ -258,6 +258,10 @@ bool CharacterTexture(uint mesh, float2 uv, out float4 colour)
 
 // Set while following light that meets our strands: the sheets they grow on don't count then, or hair would shade twice.
 static bool SkipHairSheets = false;
+// Set while asking whether light arrives: hair takes some light and passes the rest on, fair hair nearly all of it. The sheets
+// of hair (everyone else's, or the player's without strands) would else stamp hard black shapes on faces.
+static bool HairLetsLight = false;
+float HairStops(float4 c) { return c.a * (HairLetsLight ? 1 - pow(saturate(dot(c.rgb, float3(0.2126, 0.7152, 0.0722))), 0.25) * 0.95 : 1); }
 
 bool PassesAlpha(TriangleRef t)
 {
@@ -274,7 +278,7 @@ bool PassesAlpha(TriangleRef t)
         if (!CrowdIsHair(mesh)) return true;
         uint h = asuint(t.Bary.x) * 0x9E3779B1u ^ asuint(t.Bary.y) * 0x85EBCA77u ^ t.Primitive * 0xC2B2AE3Du;
         h ^= h >> 15; h *= 0x2C1B3C6Du; h ^= h >> 12;
-        return (h & 0xFFFF) < CrowdColour(mesh, FetchTriangle(t).Uv).a * 65536;
+        return (h & 0xFFFF) < HairStops(CrowdColour(mesh, FetchTriangle(t).Uv)) * 65536;
     }
     if ((t.FirstGeom & CharacterFlag) != 0)
     {
@@ -284,7 +288,7 @@ bool PassesAlpha(TriangleRef t)
         h ^= h >> 15; h *= 0x2C1B3C6Du; h ^= h >> 12;
         // Between the strands there are gaps: light passes as often as the hair's texture is see-through there.
         float4 c;
-        return !CharacterTexture(t.GeomIndex, FetchTriangle(t).Uv, c) || (h & 0xFFFF) < c.a * 65536;
+        return !CharacterTexture(t.GeomIndex, FetchTriangle(t).Uv, c) || (h & 0xFFFF) < HairStops(c) * 65536;
     }
     TriangleData d = FetchTriangle(t);
     if (d.Material < 0) return true;

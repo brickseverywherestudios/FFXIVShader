@@ -157,7 +157,7 @@ public sealed class Plugin : IDalamudPlugin
             Hair.HideWater = Configuration.MasterEnabled && Core.LightsThePicture && (Core.Settings.HideGameWater || Core.Settings.OwnWater);
             Hair.Hide = Configuration.MasterEnabled && Core.LightsThePicture && Core.Settings.StrandHair && Scene.Characters.StrandsReady;
             Flare.Share = Configuration.MasterEnabled && Core.LightsThePicture ? Core.SunThroughClouds : 1;
-            Flare.Glow = !(Configuration.MasterEnabled && Core.LightsThePicture) ? 1 : !SunState.Outdoors ? 0.3f : 0.15f + 0.85f * SunState.Daylight;
+            Flare.Glow = !(Configuration.MasterEnabled && Core.LightsThePicture) ? 1 : 0.1f;       // our camera makes its own (ToneMapEffect)
             Scene.OnPresent();
             SunState.Update(Volumetric.Sun.CascadesLastFrame);   // after Volumetric counted this frame's cascades
             Viewer.Render();

@@ -54,6 +54,8 @@ public sealed partial class DebugWindow
         sb.AppendLine($"Main switch {(cfg.MasterEnabled ? "on" : "OFF")}; atmosphere {(cfg.Volumetric.Enabled ? "on" : "OFF")}; our camera {(plugin.ToneMap.Enabled ? "on" : "OFF")}");
         sb.AppendLine($"NVIDIA files: {NvidiaFiles.Now} {NvidiaFiles.Message}");
         sb.AppendLine($"Renderer: {plugin.Core.Status}");
+        var cut = plugin.Core.Cut;
+        sb.AppendLine($"Our moment in the game's frame (SceneCut): {cut.Frames} frames, missed in {cut.Missed}; the game's reflection passes {(cut.GameReflections ? "seen" : "NOT seen")}; counting rule checked {cut.Compared}, wrong {cut.Wrong}");
         sb.AppendLine($"Frames lately: {FrameProfiler.AverageFrameMs():F1} ms ({1000 / Math.Max(FrameProfiler.AverageFrameMs(), 0.01):F0} fps)");
         sb.AppendLine($"Zone {Plugin.ClientState.TerritoryType}; weather {plugin.Volumetric.Weather.Name}");
         sb.AppendLine();

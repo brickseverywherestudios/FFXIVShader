@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
@@ -57,6 +58,8 @@ public sealed unsafe class WorldAccel : IDisposable
     private readonly Dx12Bridge bridge;
     private readonly List<nint> blases = new();
     private readonly List<nint> pools = new();
+    /// <summary>What each piece of geometry is (model, kind of mesh, material), for diagnostics.</summary>
+    public string[] About { get; private set; } = [];
     private readonly List<nint> temporary = new(); // upload buffers and scratch: freed once the GPU finished
 
     [StructLayout(LayoutKind.Sequential)]
@@ -105,6 +108,8 @@ public sealed unsafe class WorldAccel : IDisposable
             uvs.AddRange(g.Uvs.Length == g.Positions.Length / 3 * 8 ? g.Uvs : NoUvs(g.Positions.Length / 3));
             indices.AddRange(g.Indices);
         }
+
+        About = models.SelectMany(m => m.Parts).Select(p => p.About ?? "").ToArray();
 
         // ---- Materials and the texture pool.
         var texOffsets = new uint[world.Textures.Count];

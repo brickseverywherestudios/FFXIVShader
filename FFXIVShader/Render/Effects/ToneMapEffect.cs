@@ -36,6 +36,10 @@ public sealed unsafe class ToneMapEffect : IDisposable
     /// sunlight to white. Focus, vignette, grain and colour settings still apply.</summary>
     public static volatile bool OurPicture;
 
+    /// <summary>How much light any lens spreads around bright things. Takes the place of the game's glow, which laid a haze
+    /// three times as strong as a sign's own light over it and all around it (LensFlare.Glow).</summary>
+    private const float LensGlow = 0.04f;
+
     /// <summary>0 = whole screen ours; 0.5 = left half shows the game's original for comparison.</summary>
     public volatile float Split;
 
@@ -190,9 +194,11 @@ float4 PSMain(VsOut i) : SV_Target
         float metered = ExposureTex.Load(int3(0, 0, 0)).r;                 // log2 of the scene's average brightness
         // Our picture: the eye adapts, but not all the way, or night would look like day. From a sunny street (about
         // 2^-1) down, only half the difference is made up: our moonlit night ends up about 2 stops darker.
-        if (Pad > 0.5) metered = -1 + (metered + 1) * 0.5;
+        // By day that is different: in the shade of a building the eye adapts nearly whole.
+        float day = saturate(Pad - 1);
+        if (Pad > 0.5) metered = -1 + (metered + 1) * (metered < -1 ? lerp(0.5, 0.85, day) : 0.5);
         // Below a dim street the eye gains little more: night is dark, and lamps don't blow up into white balls.
-        if (Pad > 0.5) metered = max(metered, -1.6 + (metered + 1.6) * 0.45);
+        if (Pad > 0.5) metered = max(metered, -1.6 + (metered + 1.6) * lerp(0.45, 0.8, day));
         float exposure = AutoExposure > 0.5 ? 0.18 / exp2(metered) : 1;
         c *= clamp(exposure, 1e-4, 1e4) * ExposureScale * WhiteBalance;
         c = SatVibrance(c);
@@ -352,7 +358,7 @@ float4 PSMain(VsOut i) : SV_Target
             var rtm = RenderTargetManager.Instance();
             var cam = RenderInfo.GetRenderCamera();
             var depth = rtm != null ? rtm->DepthStencil : null;
-            if (!cinematic.Run(FullscreenPass.Srv(hdr), hdr->ActualWidth, hdr->ActualHeight, s.AdaptSpeed, s.Bloom > 0, s,
+            if (!cinematic.Run(FullscreenPass.Srv(hdr), hdr->ActualWidth, hdr->ActualHeight, s.AdaptSpeed, s.Bloom > 0 || ours, s,
                                FullscreenPass.Srv(depth), cam != null ? cam->NearPlane : 0))
             { Status = "Cinematic camera: " + cinematic.Error; return; }
             input = cinematic.SourceSrv;
@@ -387,7 +393,7 @@ float4 PSMain(VsOut i) : SV_Target
             Frame = frame++,
             ReplaceCurve = cine ? (ownCurve ? 2 : 3) : replace ? 1 : 0,
             AutoExposure = s.AutoExposure || ours ? 1 : 0,
-            Bloom = Math.Clamp(s.Bloom, 0, 1), Grain = Math.Clamp(s.Grain, 0, 0.2f), Aberration = Math.Clamp(s.Aberration, 0, 5), Pad = ours ? 1 : 0,
+            Bloom = Math.Clamp(s.Bloom + (ours ? LensGlow : 0), 0, 1), Grain = Math.Clamp(s.Grain, 0, 0.2f), Aberration = Math.Clamp(s.Aberration, 0, 5), Pad = !ours ? 0 : 1 + (SunState.Outdoors ? SunState.Daylight : 0),
         };
         Span<nint> inputs = stackalloc nint[] { input, exposureSrv, bloomSrv };
         if (pass.Draw(toned, cine ? inputs : inputs[..1], &p))

@@ -34,7 +34,11 @@ public sealed unsafe class WorldCapture
     }
 
     /// <summary>One mesh of a model: a range of its index list, drawn with one material.</summary>
-    public readonly record struct Part(uint IndexStart, uint IndexCount, int Material);
+    public readonly record struct Part(uint IndexStart, uint IndexCount, int Material)
+    {
+        /// <summary>For diagnostics: model, kind of mesh, material, shader.</summary>
+        public string? About { get; init; }
+    }
 
     /// <summary>What a ray hit needs of a material: diffuse texture, cut-out threshold, tint and glow.</summary>
     /// <summary>IsWater: a water surface (water/river shader): see-through for rays, a mirror for reflections.</summary>
@@ -478,7 +482,8 @@ public sealed unsafe class WorldCapture
                 }
                 var start = (uint)indices.Count;
                 foreach (var i in mesh.Indices) indices.Add(baseVertex + i);
-                parts.Add(new Part(start, (uint)mesh.Indices.Length, LoadMaterial(data, mesh.Material, result)));
+                parts.Add(new Part(start, (uint)mesh.Indices.Length, LoadMaterial(data, mesh.Material, result))
+                    { About = $"{path} [{string.Join("+", mesh.Types ?? [])}] {mesh.Material?.MaterialPath} {mesh.Material?.ShaderPack} flags {mesh.Material?.File?.MaterialHeader.Unknown1:X}" });
             }
             if (indices.Count < 3) return new Geometry { Path = path };
             return new Geometry

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
@@ -24,7 +25,9 @@ public sealed unsafe class LightCapture : IDisposable
     public const int MaxLamps = 1024, PerCell = 24;
     public const int CellsX = 48, CellsY = 16, CellsZ = 48;
     public const float Cell = 4;
-    private const int MaxList = 1 << 16, Slots = 3;
+    private const int MaxList = 1 << 19, Slots = 3;
+    /// <summary>Lamps weaker than this in a cell are left out (sunlight is 2.4 in the same numbers).</summary>
+    private const float Faint = 0.0015f;
 
     /// <summary>GPU layout (96 bytes).</summary>
     [StructLayout(LayoutKind.Sequential)]
@@ -171,6 +174,9 @@ public sealed unsafe class LightCapture : IDisposable
     /// <summary>Furthest its light gets from its middle.</summary>
     private static float Reach(in Lamp l) => l.CosOuter < -2.5f ? l.Range + l.Half.Length() : l.Range;
 
+    private const float CellRadius = Cell * 0.8661f;
+    private bool fullSaid;
+
     private Snapshot Sort(List<(Lamp Lamp, nint Object)> found, Vector3 camera)
     {
         var size = new Vector3(CellsX, CellsY, CellsZ) * Cell;
@@ -206,8 +212,24 @@ public sealed unsafe class LightCapture : IDisposable
                     d2 *= d2;
                 }
                 else d2 = Vector3.DistanceSquared(l.Position, Vector3.Clamp(l.Position, low, low + new Vector3(Cell)));
-                if (d2 < reach * reach) (cells[(z * CellsY + y) * CellsX + x] ??= new()).Add((strength / MathF.Pow(Math.Max(d2, 1), l.Power * 0.5f), (uint)i));
+                if (d2 >= reach * reach) continue;
+                // A spot only where its beam goes. Solution Nine has spots that reach for kilometres, aimed at far-off towers: they
+                // used to fill the list of every cell there is, until none was left for the lamps of the place itself.
+                if (l.CosOuter > -1.5f)
+                {
+                    var to = low + new Vector3(Cell * 0.5f) - l.Position;
+                    var away = to.Length();
+                    if (away > CellRadius && MathF.Acos(Math.Clamp(Vector3.Dot(to, l.Direction) / away, -1, 1)) >
+                        MathF.Acos(Math.Clamp(l.CosOuter, -1, 1)) + MathF.Asin(CellRadius / away)) continue;
+                }
+                var here = strength / MathF.Pow(Math.Max(d2, 1), l.Power * 0.5f);
+                if (here > Faint) (cells[(z * CellsY + y) * CellsX + x] ??= new()).Add((here, (uint)i));
             }
+        }
+        if (cells.Sum(c => Math.Min(c?.Count ?? 0, PerCell)) is var all && all > MaxList && !fullSaid)
+        {
+            fullSaid = true;
+            Plugin.Log.Warning($"Lamps: {all:N0} entries don't fit into {MaxList:N0}; parts of this place stay dark.");
         }
         var snapshot = new Snapshot { Lamps = found.ConvertAll(f => f.Lamp).ToArray(), Objects = found.ConvertAll(f => f.Object).ToArray(), Cells = new uint[cells.Length], Corner = corner, Number = ++number };
         var list = new List<uint>();
@@ -215,6 +237,8 @@ public sealed unsafe class LightCapture : IDisposable
         {
             if (cells[i] is not { } c) continue;
             if (c.Count > PerCell) c.Sort((a, b) => b.Strength.CompareTo(a.Strength));
+            var strongest = c.Max(x => x.Strength);          // next to it, nobody sees these
+            c.RemoveAll(x => x.Strength < strongest * 0.004f);
             var n = Math.Min(Math.Min(c.Count, PerCell), MaxList - list.Count);
             snapshot.Cells[i] = (uint)list.Count << 8 | (uint)n;
             for (var k = 0; k < n; k++) list.Add(c[k].Lamp);

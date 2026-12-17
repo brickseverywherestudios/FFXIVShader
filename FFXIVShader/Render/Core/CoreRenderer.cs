@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
@@ -249,7 +250,7 @@ float4 PSMain(VsOut i) : SV_Target
             ViewX = new Vector4(v.M11, v.M21, v.M31, v.M41), ViewY = new Vector4(v.M12, v.M22, v.M32, v.M42), ViewZ = new Vector4(v.M13, v.M23, v.M33, v.M43),
             SunDir = outdoors ? SunState.ToVisibleBody : Vector3.UnitY, SunCosAngle = MathF.Cos((SunState.Daylight > 0 ? 0.5f : Math.Clamp(sky.Settings.MoonSize * 0.5f, 0.3f, 2)) * MathF.PI / 180),
             Frame = frame, Bounces = (uint)Math.Clamp(s.Bounces, 1, 8), Paths = (uint)Math.Clamp(PhotoMode.Active ? s.Paths * 4 : s.Paths, 1, 16), Flags = (s.LightsOff ? 1u : 0) | (indoors ? 4u : 0) | (s.OwnWater ? 8u : 0) | (TestFlow ? 16u : 0), WaterInfo = WaterNow(), AirInfo = new Vector4(sky.Wind.Now.Travelled, outdoors ? rainNow : 0, outdoors ? wetness : 0), Fill = indoors ? new Vector4(SunState.PlaceLight(), 0) : Vector4.Zero,
-            Near = cam->NearPlane, MaxDistance = 2000, EmissiveStrength = 1, View = (uint)Math.Clamp(s.View, 0, 10),
+            Near = cam->NearPlane, MaxDistance = 2000, EmissiveStrength = neon, View = (uint)Math.Clamp(s.View, 0, 11),
             CloudMap = outdoors && sky.CloudShadowMap != null ? sky.CloudMapParams with { W = sky.CloudMapParams.W > 0 ? 1 : 0 } : Vector4.Zero,
         };
         if (!streamline.SetOptions(w, h, 6, v, inv)) { Fail(streamline.Error); return; }
@@ -458,13 +459,31 @@ float4 PSMain(VsOut i) : SV_Target
         Brightest = f[0];
         if (f[37] >= 0 && f[37] <= 1) SunThroughClouds += (f[37] - SunThroughClouds) * 0.15f;
         var u = (uint*)f;
+        if (u[53] > 0)
+        {
+            var around = Math.Clamp((u[54] / 1000f / u[53] - 0.03f) / 0.17f, 0, 1);
+            neon += (2.5f * around * around * (3 - 2 * around) - neon) * 0.04f;
+        }
         if (rt.Characters.Speed > 0.02f && u[20] > 0) { walkFrames++; walkGap += u[21] / 100.0 / u[20]; walkBad = Math.Max(walkBad, 100.0 * u[22] / u[20]); }
+        for (var spot = 43; spot <= 48; spot += 5)
+            if (f[spot] > 0 && rt.World is { } copy && DateTime.UtcNow > nextBlockers)
+            {
+                var line = FormattableString.Invariant($"Lamp test: strongest lamp {f[spot]:F1} m away. In between:");
+                for (var k = 1; k <= 4 && u[spot + k] != 0; k++)
+                    line += FormattableString.Invariant($"\n   at {(u[spot + k] >> 22) / 10.0:F1} m: {copy.About.ElementAtOrDefault((int)(u[spot + k] & 0x3FFFFF) - 1)}");
+                Plugin.Log.Information(line);
+                if (spot == 48) nextBlockers = DateTime.UtcNow.AddSeconds(5);
+            }
         Numbers = FormattableString.Invariant($"Brightest solid pixel {f[0]:G4}. Middle of the screen: picture {f[4]:G3} {f[5]:G3} {f[6]:G3}, distance {f[7]:G3}; ") +
                   FormattableString.Invariant($"light {f[8]:G3} {f[9]:G3} {f[10]:G3}, roughness {f[11]:F2}, material {f[15]:F0}; sun {f[12]:G3} {f[13]:G3} {f[14]:G3}; sky overhead {f[16]:G3} {f[17]:G3} {f[18]:G3}.") + CopyFit((uint*)f) +
                   (walkFrames == 0 ? "" : FormattableString.Invariant($" Moving ({walkFrames} frames): {walkGap / walkFrames:F1} mm, at worst {walkBad:F0}% too far apart.")) +
-                  FormattableString.Invariant($" Moment found in {RenderInfo.MomentsFound} frames, missed in {RenderInfo.MomentsMissed}. Lamps: {rt.Lamps.Used} of {rt.Lamps.Found}. Game water: {gameHair.Water.Drawn} draws, {gameHair.Water.Hidden} hidden; ours on {u[36]:N0} pixels. Sun through the clouds {SunThroughClouds:F2}. {rt.Crowd.Status} {rt.Sway.Status} ") + GpuTimes.Text;
+                  FormattableString.Invariant($" Moment found in {RenderInfo.MomentsFound} frames, missed in {RenderInfo.MomentsMissed}. Lamps: {rt.Lamps.Used} of {rt.Lamps.Found}. Game water: {gameHair.Water.Drawn} draws, {gameHair.Water.Hidden} hidden; ours on {u[36]:N0} pixels. Sun through the clouds {SunThroughClouds:F2}. {rt.Crowd.Status} {rt.Sway.Status} ") + FormattableString.Invariant($"Neon strength {1 + neon:F1}. ") + GpuTimes.Text;
     }
 
+    /// <summary>How much brighter bright signs are than the game can store (Shining in Core.hlsl): none in a dark street, 2.5 times
+    /// more where everything around is lit. Follows the light on things around, without the glow itself.</summary>
+    private float neon;
+    private DateTime nextBlockers;
     private int walkFrames;
     private double walkGap, walkBad;
 
@@ -473,6 +492,7 @@ float4 PSMain(VsOut i) : SV_Target
         FormattableString.Invariant($" Character copy off by {u[21] / 100.0 / u[20]:F1} mm on average, {100.0 * u[22] / u[20]:F1}% too far apart.") +
         (u[25] == 0 ? "" : FormattableString.Invariant($" Others: {u[26] / 100.0 / u[25]:F1} mm, {100.0 * u[27] / u[25]:F1}% too far apart.")) +
         (u[28] == 0 ? "" : FormattableString.Invariant($" Scenery copy: colour off by {u[29] / 10.0 / u[28]:F1}% (old way {u[30] / 10.0 / u[28]:F1}%), direction {u[31] / 10.0 / u[28]:F1} degrees without bumps, {u[32] / 10.0 / u[28]:F1} with, {u[33] / 10.0 / u[28]:F1} with u turned round, roughness {u[34] / 10.0 / u[28]:F1}%, tint {u[35] / 10.0 / u[28]:F1}%.")) +
+        (u[39] == 0 ? "" : FormattableString.Invariant($" Glow: {u[39]:N0} glowing pixels, our copy knows of {100.0 * u[40] / u[39]:F0}%; brightness {u[41] / 100.0 / u[39]:F2} in the game, {u[42] / 100.0 / u[39]:F2} in our copy.")) +
         (u[23] == 0 ? "" : FormattableString.Invariant($" Hair: {100.0 * u[24] / u[23]:F0}% of looks hit a strand."));
 
     private static void Barrier(ID3D12GraphicsCommandList4* list, ID3D12Resource* r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to)

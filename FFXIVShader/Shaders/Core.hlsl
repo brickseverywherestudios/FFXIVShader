@@ -137,7 +137,9 @@ bool Visible(float3 origin, float3 dir, float len, uint mask)
     r.Origin = origin; r.Direction = dir; r.TMin = 0.01; r.TMax = len;
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
     q.TraceRayInline(World, RAY_FLAG_NONE, mask, r);
+    HairLetsLight = true;
     TRACE_WITH_CUTOUTS(q)
+    HairLetsLight = false;
     return q.CommittedStatus() == COMMITTED_NOTHING;
 }
 
@@ -162,6 +164,15 @@ bool Project(float3 p, out int2 pixel, out float dist)
     return true;
 }
 
+// What shines by itself. The game can't store glow above 1, about as bright as a wall in the shade of our daylight, so neon
+// looked like paint in bright places. Its bright parts get back what was cut off; faint glow stays faint. In the dark 1 is
+// plenty (CoreRenderer.neon).
+float3 Shining(float3 g)
+{
+    float most = saturate(max(g.r, max(g.g, g.b)));
+    return g * (1 + EmissiveStrength * most * most);
+}
+
 struct Hit { float3 Position; float3 Normal; float3 Albedo; float3 Emissive; float3 Bumpy; float Rough; float Tint; };   // Bumpy: the normal with bumps
 
 // Surface data at a committed hit. Where the game drew the same spot on screen, its exact colour is used.
@@ -184,7 +195,7 @@ Hit SurfaceAt(RayQuery<RAY_FLAG_NONE> q, float3 origin, float3 dir)
     {
         Surface s = SceneryAt(td, (float3x3)q.CommittedObjectToWorld3x4(), h.Normal);
         h.Albedo = s.Colour; h.Bumpy = s.Normal; h.Rough = s.Rough; h.Tint = s.Tint;
-        if (td.Material >= 0) h.Emissive = GlowAt(td.Material, td.Uv) * EmissiveStrength;
+        if (td.Material >= 0) h.Emissive = Shining(GlowAt(td.Material, td.Uv));
     }
     int2 px; float camDist;
     if (Project(h.Position, px, camDist) && abs(abs(GameDistance[px]) - camDist) < 0.02 * camDist + 0.1)
@@ -192,7 +203,13 @@ Hit SurfaceAt(RayQuery<RAY_FLAG_NONE> q, float3 origin, float3 dir)
         float3 a = Albedo[px].rgb;
         h.Albedo = a * a;                               // the game's own colour (dyes, decals, blended terrain)
         h.Rough = Material[px].g;                       // ... and shine (wet ground)
-        if (charMesh < 0 && CrowdMeshOf(td.Material) < 0) h.Tint = Material[px].b;
+        if (charMesh < 0 && CrowdMeshOf(td.Material) < 0)
+        {
+            h.Tint = Material[px].b;
+            // ... and glow: the game colours it per object, which our copy doesn't know.
+            float4 shines = SmoothNormals[px];
+            if ((uint)(GBuffer0[px].a * 255 + 0.5) >= 128) h.Emissive = shines.a > 0.004 ? Shining(shines.rgb * shines.rgb) : 0;
+        }
     }
     h.Albedo = min(h.Albedo, 0.95);                     // nothing reflects everything (keeps paths finite)
     return h;
@@ -435,7 +452,7 @@ float3 TraceRadiance(float3 origin, float3 dir, uint mask, inout uint seed, out 
 
         Hit h = SurfaceAt(q, origin, dir);
         float3 p = h.Position + h.Normal * 0.02;
-        if ((Flags & FlagLightsOff) == 0) sum += throughput * h.Emissive;
+        if ((Flags & FlagLightsOff) == 0) sum += throughput * h.Emissive * (mirror && bounce == 0 ? 1 : 1 + EmissiveStrength);   // the light it sends out was cut off just the same
         if (bounce == 0) FirstAlbedo = h.Albedo;
         // Rooms and caves: the place's soft light lies on everything we see lit by others, never on a surface directly,
         // so corners and gaps stay dark and colours rub off.
@@ -560,7 +577,9 @@ float3 HairShine(float3 T, float3 L, float3 V, float3 colour, float rough, float
 
     f = HairFresnel(cd * 0.5);
     sum += Bell(b * 2, sl + sv - 4 * tilt) * exp(17 * cp - 16.78) * (1 - f) * (1 - f) * f * pow(c, 0.8 / cd);
-    return sum * sqrt(1 - sl * sl);
+    // Seen against the light a single strand can flash far brighter than any white surface. One of ours stands for a small
+    // bundle of real ones, which shade each other: without a ceiling every loose hair at the rim turns into a white line.
+    return min(sum * sqrt(1 - sl * sl), 0.15);
 }
 
 // What of the player's hair a ray from the camera meets: one of our strands, or between them the sheet of the game's
@@ -1157,7 +1176,7 @@ void main(uint2 id : SV_DispatchThreadID)
     if (type >= 128 && SmoothNormals[id].a > 0.004)          // glowing scenery keeps its glow where the smooth normal was
     {
         glows = true;
-        glow = smoothRaw * smoothRaw * EmissiveStrength;
+        glow = Shining(smoothRaw * smoothRaw);
         ng = n;
     }
     if (eye) ng = n;                                         // the game stores no smooth normal for eyes
@@ -1455,6 +1474,12 @@ void main(uint2 id : SV_DispatchThreadID)
         else a = CharacterTexture(copyMesh, FetchTriangle(on).Uv, c) ? c.rgb : float3(1, 0, 1);
     }
     if (any(isnan(colour)) || any(isinf(colour))) colour = 0;
+    else if (all((id & 7) == 0))                             // how bright things around are (CoreRenderer.neon)
+    {
+        uint had;
+        Probe.InterlockedAdd(212, 1, had);
+        Probe.InterlockedAdd(216, (uint)(min(Luma(a * diffuse), 2) * 1000), had);
+    }
 
     if (View >= 8)
     {
@@ -1492,13 +1517,69 @@ void main(uint2 id : SV_DispatchThreadID)
             }
         }
     }
+    if (View == 11)
+    {
+        // What stands between two spots on the ground and the lamp that should light them most?
+        uint spot = all(id == uint2(Width * 0.5, Height * 0.85)) ? 172 : all(id == uint2(Width * 0.25, Height * 0.62)) ? 192 : 0;
+        int3 cellAt = (int3)floor((pos - LampGrid.xyz) / 4);
+        if (spot != 0 && LampGrid.w != 0 && all(cellAt >= 0) && all(cellAt < int3(48, 16, 48)))
+        {
+            uint cell = LampCells[(cellAt.z * 16 + cellAt.y) * 48 + cellAt.x];
+            float most = 0, len = 0;
+            float3 way = 0;
+            for (uint i = 0; i < (cell & 255); i++)
+            {
+                Lamp l = Lamps[LampList[(cell >> 8) + i]];
+                float3 to = LampFrom(l, pos) - pos;
+                float d2 = max(dot(to, to), 1e-4);
+                to *= rsqrt(d2);
+                float w = Luma(LampAt(l, to, d2)) * saturate(dot(ng, to));
+                if (w > most) { most = w; len = sqrt(d2); way = to; }
+            }
+            Probe.Store(spot, asuint(len));
+            float from = 0.05;
+            for (uint k = 0; k < 4 && most > 0; k++)
+            {
+                RayDesc r;
+                r.Origin = pos + ng * 0.03; r.Direction = way; r.TMin = from; r.TMax = len;
+                RayQuery<RAY_FLAG_NONE> q;
+                q.TraceRayInline(World, RAY_FLAG_NONE, MaskWorld, r);
+                TRACE_WITH_CUTOUTS(q)
+                if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) break;
+                from = q.CommittedRayT() + 0.01;
+                Probe.Store(spot + 4 + k * 4, (q.CommittedInstanceContributionToHitGroupIndex() + q.CommittedGeometryIndex() + 1) | (uint)min(q.CommittedRayT() * 10, 1023) << 22);
+            }
+        }
+        // What our copy knows of glow, where the game shows some (its own number, per object, next to it).
+        colour = 0;
+        RayDesc r;
+        r.Origin = InvView3.xyz; r.Direction = viewDir; r.TMin = 0.05; r.TMax = dist * 1.02 + 0.1;
+        RayQuery<RAY_FLAG_NONE> q;
+        q.TraceRayInline(World, RAY_FLAG_NONE, MaskWorld, r);
+        TRACE_WITH_CUTOUTS(q)
+        if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+        {
+            TriangleRef tr;
+            COMMITTED_REF(q, tr)
+            TriangleData td = FetchTriangle(tr);
+            if (td.Material >= 0) colour = GlowAt(td.Material, td.Uv);
+        }
+        if (glows)
+        {
+            uint was;
+            Probe.InterlockedAdd(156, 1, was);
+            Probe.InterlockedAdd(160, Luma(colour) > 0.002 ? 1 : 0, was);
+            Probe.InterlockedAdd(164, (uint)(Luma(smoothRaw * smoothRaw) * 100), was);
+            Probe.InterlockedAdd(168, (uint)(min(Luma(colour), 100) * 100), was);
+        }
+    }
     if (View == 2 || View == 7) colour = a;                  // 7: the character in the colours of our copy (pink = none)
     if (View == 3) colour = n * 0.5 + 0.5;
     if (View == 4) colour = solid;
     if (View == 5) colour = diffuse;                          // all light, without the surface colours
     if (View == 6) colour = strands ? abs(strand) * 0.2 : 0;        // which way the hair runs (green = up and down)
     ColourOut[id] = float4(colour, 1);
-    AlbedoOut[id] = float4(glows ? 1 : a, 1);
+    AlbedoOut[id] = float4(glows ? saturate(a + glow) : a, 1);       // the pattern of a sign, so that the clean-up keeps it sharp
     ShineAlbedoOut[id] = float4(ShineAlbedo(f0, rough * rough, nv), 1);
     NormalRoughOut[id] = float4(n, rough);
     DepthOut[id] = Near / max(-dist * dot(viewDir, InvView2.xyz), 1e-3);            // as the game: reversed, endless far

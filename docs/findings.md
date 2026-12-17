@@ -519,6 +519,24 @@ clouds let through at the camera (`CloudShade`, probe byte 148, `CoreRenderer.Su
   2.7x the lantern's own light. `LensFlare.Glow` dims `Unk280` in the dark (0.15 at night, 0.3 without a sky, 1 by day).
 - Test: `core nosky 1` lights any place as if it had no sky.
 
+## Solution Nine: haze over neon, hair on faces (2026-12-16)
+
+- **Haze over signs and around neon strips:** identical in `core view 1` (before NVIDIA's clean-up) and with our own bloom at 0,
+  so it is the game's glow, which ran at full strength by day. `LensFlare.Glow` is now 0.1 everywhere; our lens adds 4% (`LensGlow`).
+  Seen in game: haze gone.
+- **Neon looked like paint by day:** glow in `gBuffers[4]` is cut off at 1. `Shining` gives bright glow up to 3.5 times that where
+  things around are well lit, nothing extra in the dark (`CoreRenderer.neon`, measured from the light on things). What it sends out
+  to others is raised the same way.
+- **Solution Nine almost black:** the zone has about 2,000 lamps, some spots with a range of 180 km, aimed at far-off towers. They
+  were entered in every cell of the lamp grid, the list (65,536) was full after a few rows, and the rest of the grid had no lamps
+  at all. Now a spot is only entered where its beam goes, faint lamps are left out, and the list is 8 times as long (warning in the log
+  if it ever fills up). `core view 11` logs the strongest lamp for two spots on the ground and what stands in between ("Lamp test").
+- **Shade by day:** the camera now makes up most of the darkness by day (85%), still half at night.
+- **Glow colour per object:** where a reflected or bounced spot is on screen, its glow now comes from `gBuffers[4]`. Off screen
+  our copy still knows only the material's own glow, not the object's.
+- **Hard dark shapes on faces:** sheets of hair blocked light whole. Now light gets through by hair colour (`HairStops`). Not yet seen on a sunlit face.
+- **White lines at the rim of hair:** suspected cause: single strands against the sun flashing far above white. `HairShine` has a ceiling. Not yet seen in sunlight.
+
 ## Our moon (2026-12-16)
 
 - Drawn in the sky shader (`MoonSurface` in `VolumetricEffect.cs`) where the game's moon is (opposite the sun). The game's moon
