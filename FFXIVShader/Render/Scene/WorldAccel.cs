@@ -38,6 +38,19 @@ public sealed unsafe class WorldAccel : IDisposable
     public D3D12_RAYTRACING_INSTANCE_DESC[] Instances { get; private set; } = Array.Empty<D3D12_RAYTRACING_INSTANCE_DESC>();
     public int BlasCount => blases.Count;
 
+    /// <summary>A model's place in the pools and its BLAS layout (pointing at the pooled, still vertices).</summary>
+    public sealed class ModelInfo
+    {
+        public uint VertexBase, VertexCount;
+        public D3D12_RAYTRACING_GEOMETRY_DESC[] Geometry = Array.Empty<D3D12_RAYTRACING_GEOMETRY_DESC>();
+        /// <summary>Some of its corners sway in the wind.</summary>
+        public bool Sways;
+    }
+    public ModelInfo[] Models { get; private set; } = Array.Empty<ModelInfo>();
+    /// <summary>Per entry of <see cref="Instances"/>: its model and where it stands.</summary>
+    public int[] InstanceModel { get; private set; } = Array.Empty<int>();
+    public Matrix4x4[] InstanceWorld { get; private set; } = Array.Empty<Matrix4x4>();
+
     /// <summary>GPU addresses for t5..t10: Indices, Uvs, Positions, Geoms, Materials, TexturePool.</summary>
     public readonly ulong[] PoolAddresses = new ulong[6];
 
@@ -186,6 +199,8 @@ public sealed unsafe class WorldAccel : IDisposable
 
         // ---- Instances.
         var instances = new List<D3D12_RAYTRACING_INSTANCE_DESC>(world.Instances.Count);
+        var instanceModel = new List<int>(world.Instances.Count);
+        var instanceWorld = new List<Matrix4x4>(world.Instances.Count);
         foreach (var inst in world.Instances)
         {
             if (!modelIndex.TryGetValue(inst.Path, out var mi)) continue;
@@ -204,9 +219,17 @@ public sealed unsafe class WorldAccel : IDisposable
             desc.InstanceContributionToHitGroupIndex = firstGeom[mi]; // where this model's meshes start in Geoms
             desc.AccelerationStructure = ((ID3D12Resource*)results[mi])->GetGPUVirtualAddress();
             instances.Add(desc);
+            instanceModel.Add(mi);
+            instanceWorld.Add(m);
         }
         InstanceCount = instances.Count;
         Instances = instances.ToArray();
+        InstanceModel = instanceModel.ToArray();
+        InstanceWorld = instanceWorld.ToArray();
+        var infos = new ModelInfo[models.Count];
+        for (var mi = 0; mi < models.Count; mi++)
+            infos[mi] = new ModelInfo { VertexBase = vertexBase[mi], VertexCount = (uint)(models[mi].Positions.Length / 3), Geometry = blasDescs[mi], Sways = models[mi].Sways };
+        Models = infos;
 
         var instanceBuffer = Upload(MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(instances)));
         var tlasInputs = new D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS

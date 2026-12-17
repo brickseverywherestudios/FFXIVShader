@@ -25,7 +25,9 @@ public sealed unsafe class WorldCapture
     {
         public string Path = "";
         public float[] Positions = Array.Empty<float>(); // xyz per vertex, model space
-        public float[] Uvs = Array.Empty<float>();       // per vertex 8: u, v, smooth normal (octahedral x, y); second u, v, share of the second layer, 0
+        public float[] Uvs = Array.Empty<float>();       // per vertex 8: u, v, smooth normal (octahedral x, y); second u, v, share of the second layer, sway
+        /// <summary>Some corners sway in the wind (the last Uvs entry holds the bits of the second vertex colour: r, g, b in bytes 0-2).</summary>
+        public bool Sways;
         public uint[] Indices = Array.Empty<uint>();     // model-local vertex indices
         public List<Part> Parts = new();                 // one per mesh: its index range and material
         public Vector3 Min, Max;
@@ -450,19 +452,26 @@ public sealed unsafe class WorldCapture
             var parts = new List<Part>();
             var min = new Vector3(float.MaxValue);
             var max = new Vector3(float.MinValue);
+            var sways = false;
             foreach (var mesh in model.Meshes)
             {
                 if (mesh?.Vertices == null || mesh.Indices == null || mesh.Indices.Length < 3) continue;
                 var baseVertex = (uint)(positions.Count / 3);
-                foreach (var v in mesh.Vertices)
+                var colours = Colours(model.File, mesh.MeshIndex, mesh.Vertices.Length);
+                for (var vi = 0; vi < mesh.Vertices.Length; vi++)
                 {
+                    var v = mesh.Vertices[vi];
                     var p = v.Position ?? Vector4.Zero;
                     positions.Add(p.X); positions.Add(p.Y); positions.Add(p.Z);
                     var uv = v.UV ?? Vector4.Zero;
                     var nrm = v.Normal ?? Vector3.Zero;
                     var oct = Octahedral(new Vector3(nrm.X, nrm.Y, nrm.Z));
                     uvs.Add(uv.X); uvs.Add(uv.Y); uvs.Add(oct.X); uvs.Add(oct.Y);
-                    uvs.Add(uv.Z); uvs.Add(uv.W); uvs.Add(Math.Clamp(v.Color?.W ?? 0, 0, 1)); uvs.Add(0);
+                    // Lumina keeps only the LAST vertex colour; models that sway have two, and the second is the sway.
+                    var share = colours != null ? (colours[vi * 2] >> 24) / 255f : Math.Clamp(v.Color?.W ?? 0, 0, 1);
+                    var sway = colours != null ? colours[vi * 2 + 1] & 0xFFFFFF : 0;
+                    sways |= (sway & 0xFF00FF) != 0;
+                    uvs.Add(uv.Z); uvs.Add(uv.W); uvs.Add(share); uvs.Add(BitConverter.UInt32BitsToSingle(sway));
                     var p3 = new Vector3(p.X, p.Y, p.Z);
                     min = Vector3.Min(min, p3);
                     max = Vector3.Max(max, p3);
@@ -475,7 +484,7 @@ public sealed unsafe class WorldCapture
             return new Geometry
             {
                 Path = path, Positions = positions.ToArray(), Uvs = uvs.ToArray(), Indices = indices.ToArray(),
-                Parts = parts, Min = min, Max = max,
+                Parts = parts, Min = min, Max = max, Sways = sways,
             };
         }
         catch (Exception e)
@@ -483,6 +492,36 @@ public sealed unsafe class WorldCapture
             Plugin.Log.Debug($"Model load failed {path}: {e.Message}");
             return null;
         }
+    }
+
+    /// <summary>
+    /// Both vertex colours of a mesh straight from the file, as RGBA bytes (r in the lowest): pairs (first, second) per corner.
+    /// Null unless the mesh has two colours as 4 bytes each. The second one says how a corner sways in the wind: r how far,
+    /// g when (its share of the swing), b how far it bobs up (docs/findings.md, "How the game sways leaves and flags").
+    /// </summary>
+    private static uint[]? Colours(Lumina.Data.Files.MdlFile? file, int meshIndex, int count)
+    {
+        if (file == null || meshIndex < 0 || meshIndex >= file.Meshes.Length || meshIndex >= file.VertexDeclarations.Length) return null;
+        Lumina.Data.Parsing.MdlStructs.VertexElement? first = null, second = null;
+        foreach (var e in file.VertexDeclarations[meshIndex].VertexElements)
+        {
+            if (e.Stream == 255) break;
+            if (e.Usage != 7 || e.Type != 8) continue;                  // colour, 4 bytes
+            if (e.UsageIndex == 0) first = e; else if (e.UsageIndex == 1) second = e;
+        }
+        if (first is not { } a || second is not { } b) return null;
+        var mesh = file.Meshes[meshIndex];
+        if (mesh.VertexCount != count) return null;
+        var start = (long)file.Lods[0].VertexDataOffset;
+        var data = file.Data;
+        var result = new uint[count * 2];
+        uint At(Lumina.Data.Parsing.MdlStructs.VertexElement e, int v)
+        {
+            var o = start + mesh.VertexBufferOffset[e.Stream] + (long)v * mesh.VertexBufferStride[e.Stream] + e.Offset;
+            return o < 0 || o + 4 > data.Length ? 0 : BitConverter.ToUInt32(data, (int)o);
+        }
+        for (var v = 0; v < count; v++) { result[v * 2] = At(a, v); result[v * 2 + 1] = At(b, v); }
+        return result;
     }
 
     /// <summary>Index into result.Materials, or -1 (shaded with a plain colour) if it can't be loaded.</summary>

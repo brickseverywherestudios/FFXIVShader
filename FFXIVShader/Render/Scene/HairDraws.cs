@@ -103,6 +103,7 @@ public sealed unsafe class HairDraws : IDisposable
     private void OnSetPixelShader(ImmediateContext* ctx, PixelShader* shader, nint* blocks)
     {
         Interlocked.Increment(ref inFlight);
+        var started = FrameProfiler.Recording ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         // The list holds pairs (address, size in 16-byte rows), exactly as many as the shader has constant buffers: past
         // its end there is leftover data that can look real (following one of those addresses crashed the game).
         var pairs = shader == null || (nint)blocks <= 0x10000 ? 0 : Math.Min((int)shader->ConstantBufferCount, 14);
@@ -136,6 +137,7 @@ public sealed unsafe class HairDraws : IDisposable
             if (playerColours != 0)
                 for (var i = 0; i < pairs * 2 && !playersDraw; i += 2) playersDraw = blocks[i] == playerColours;
         }
+        if (started != 0) FrameProfiler.AddHook("hair, water and lamp watch (pixel shaders)", System.Diagnostics.Stopwatch.GetTimestamp() - started);
         shaderOriginal!(ctx, shader, blocks);
         Interlocked.Decrement(ref inFlight);
     }

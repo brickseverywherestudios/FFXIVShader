@@ -47,6 +47,9 @@ public sealed unsafe class RtScene : IDisposable
     /// <summary>Everyone else.</summary>
     public CrowdScene Crowd { get; } = new();
     private readonly D3D12_RAYTRACING_INSTANCE_DESC[] crowd = new D3D12_RAYTRACING_INSTANCE_DESC[CrowdScene.MaxBodies];
+    /// <summary>Trees, bushes and flags near the camera, swaying like the game's.</summary>
+    public SwayScene Sway { get; } = new();
+    private readonly (int Instance, ulong Blas)[] swaying = new (int, ulong)[128];
     public string CharacterStatus => IncludeCharacter ? Characters.Status : "Off.";
     private bool preparedThisFrame;
     /// <summary>True when this frame's scene TLAS includes the character (valid after PrepareFrame).</summary>
@@ -229,10 +232,15 @@ float4 PSMain(VsOut i) : SV_Target
         var all = new D3D12_RESOURCE_BARRIER { Type = D3D12_RESOURCE_BARRIER_TYPE.D3D12_RESOURCE_BARRIER_TYPE_UAV };
         list->ResourceBarrier(1, &all);
 
-        var hasPlayer = Characters.Record(list, out var character);
-        var others = Crowd.Record(list, crowd);
-        if (!hasPlayer && others == 0) return sceneTlas;
+        bool hasPlayer;
+        int others, swayed;
+        D3D12_RAYTRACING_INSTANCE_DESC character;
+        using (FrameProfiler.Scope("my character and hair")) hasPlayer = Characters.Record(list, out character);
+        using (FrameProfiler.Scope("others")) others = Crowd.Record(list, crowd);
+        using (FrameProfiler.Scope("swaying trees")) swayed = Sway.Record(list, world, swaying);
+        if (!hasPlayer && others == 0 && swayed == 0) return sceneTlas;
 
+        using var tree = FrameProfiler.Scope("scene tree (copy + build)");
         // TLAS = every world instance + the character, rebuilt every frame (cheap next to tracing).
         var worldCount = world.Instances.Length;
         var room = worldCount + 2 + CrowdScene.MaxBodies;
@@ -241,6 +249,7 @@ float4 PSMain(VsOut i) : SV_Target
         var dst = (D3D12_RAYTRACING_INSTANCE_DESC*)(frameInstancesMapped + slotAt);
         fixed (D3D12_RAYTRACING_INSTANCE_DESC* src = world.Instances)
             Buffer.MemoryCopy(src, dst, (long)room * sizeof(D3D12_RAYTRACING_INSTANCE_DESC), (long)worldCount * sizeof(D3D12_RAYTRACING_INSTANCE_DESC));
+        for (var i = 0; i < swayed; i++) dst[swaying[i].Instance].AccelerationStructure = swaying[i].Blas;
         var count = worldCount;
         if (hasPlayer) dst[count++] = character;
         if (hasPlayer && Characters.StrandsInScene) dst[count++] = Characters.StrandInstance;
@@ -319,6 +328,7 @@ float4 PSMain(VsOut i) : SV_Target
             CreatePipeline();
             Characters.Init(bridge);
             Crowd.Init(bridge);
+            Sway.Init(bridge);
             Status = "Ready.";
             return true;
         }
@@ -415,6 +425,7 @@ float4 PSMain(VsOut i) : SV_Target
         distancePass.Dispose();
         Characters.Dispose();
         Crowd.Dispose();
+        Sway.Dispose();
         Lamps.Dispose();
         world?.Dispose();
         bridge?.Dispose();

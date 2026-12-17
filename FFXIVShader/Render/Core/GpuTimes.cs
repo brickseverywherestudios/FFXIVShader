@@ -23,6 +23,9 @@ public static unsafe class GpuTimes
     private static readonly List<string>[] names = { new(), new(), new() };
     private static readonly Dictionary<string, double> average = new();
     private static List<string> order = new();
+    /// <summary>Hand the steps of the frame <see cref="FrameProfiler"/> is timing to it, exactly (not averaged).</summary>
+    public static bool Profile;
+    private static int taggedSlot = -1;
 
     public static void Init(Dx12Bridge b, ulong ticksPerSecond)
     {
@@ -44,12 +47,16 @@ public static unsafe class GpuTimes
         if (heap == null || frameSlot >= Slots) { slot = -1; return; }
         slot = frameSlot;
         var old = names[slot];
+        var exact = slot == taggedSlot ? new List<(string, double)>() : null;
         for (var i = 1; i < old.Count; i++)
         {
             var ms = (mapped[slot * Most + i] - (double)mapped[slot * Most + i - 1]) / ticksPerMs;
             if (ms < 0 || ms > 1000) continue;
             average[old[i]] = average.TryGetValue(old[i], out var was) ? was + (ms - was) * 0.05 : ms;
+            exact?.Add((old[i], ms));
         }
+        if (exact != null) { FrameProfiler.Dx12Steps(exact); taggedSlot = -1; }
+        if (Profile && FrameProfiler.Recording && taggedSlot < 0) taggedSlot = slot;
         if (old.Count > 0) order = old.Skip(1).ToList();
         names[slot] = new List<string>();
         count = 0;

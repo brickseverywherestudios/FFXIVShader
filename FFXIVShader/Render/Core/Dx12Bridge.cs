@@ -262,6 +262,7 @@ public sealed unsafe class Dx12Bridge : IDisposable
     {
         fenceValue++;
         ctx11->Signal(fence11, fenceValue);
+        FrameProfiler.Step("flush: send the game's drawing so far to the graphics card");
         ctx11->Flush();
         return fenceValue;
     }
@@ -270,7 +271,9 @@ public sealed unsafe class Dx12Bridge : IDisposable
     public ID3D12GraphicsCommandList4* Begin()
     {
         slot = (slot + 1) % FrameSlots;
+        FrameProfiler.Step("wait for a free frame slot (the graphics card is still on earlier frames)");
         WaitForValue(slotFenceValue[slot]);
+        FrameProfiler.Step("start the DX12 list");
         var allocator = (ID3D12CommandAllocator*)allocators[slot];
         allocator->Reset();
         list->Reset(allocator, null);

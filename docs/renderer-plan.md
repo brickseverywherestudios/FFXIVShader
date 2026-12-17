@@ -1,6 +1,6 @@
 # Plan: our own renderer (approved by the owner, 2026-12-15)
 
-Replaces [path-tracing-plan.md](path-tracing-plan.md), which is kept for its history.
+Replaces an earlier path-tracing plan (in the git history, before 2026-12-16).
 
 **Target:** the character close-ups and city views of the FFXIV trailers, with Cyberpunk-style path tracing, at 30+ FPS
 while playing and better when the camera holds still.
@@ -89,7 +89,9 @@ rewritten. A new repo would not remove any problem that deleting this block does
   - `EndFrame` (its `slHookPresent`) must run once per frame; we call it ourselves and never touch the game's swap chain.
   - Grain must differ every frame. With a frozen pattern it takes the grain for real detail.
   - NVIDIA's four files live in `pluginConfigs/FFXIVShader/nvidia`, not in this repository: `sl.interposer.dll`,
-    `sl.common.dll`, `sl.dlss_d.dll`, `nvngx_dlssd.dll`.
+    `sl.common.dll`, `sl.dlss_d.dll`, `nvngx_dlssd.dll`. The DLSS licence forbids shipping them in an open-source
+    project, so each user fetches them from NVIDIA's GitHub release (`Render/Core/NvidiaFiles.cs`: pinned SHA-256 of the
+    package and of each file, NVIDIA's licence shown and accepted before anything is unpacked).
 
 ## Milestone 2 so far (2026-12-15): first version running, owner testing
 

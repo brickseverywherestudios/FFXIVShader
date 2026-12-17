@@ -38,6 +38,7 @@ public sealed partial class DebugWindow : Window
             plugin.Configuration.MasterEnabled = master;
             plugin.Configuration.Save();
         }
+        DrawNvidia();
         DrawCore();
 
         using (var tabs = ImRaii.TabBar("tabs"))
@@ -48,6 +49,8 @@ public sealed partial class DebugWindow : Window
                     if (tab.Success) DrawLook();
                 using (var tab = ImRaii.TabItem("Diagnostics"))
                     if (tab.Success) DrawDiagnostics();
+                using (var tab = ImRaii.TabItem("Frame timing"))
+                    if (tab.Success) DrawTiming();
                 using (var tab = ImRaii.TabItem("Texture viewer"))
                 {
                     if (tab.Success)

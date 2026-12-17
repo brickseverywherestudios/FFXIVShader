@@ -134,6 +134,7 @@ public sealed unsafe class PassRecorder : IDisposable
     private void SetTargetWork(RenderCommandSetTarget* cmd)
     {
         setTargetsThisFrame++;
+        FrameProfiler.Pass(cmd->RenderTargetCount > 0 ? (nint)cmd->RenderTargets[0].Value : 0);
         if (state == State.Recording)
         {
             try { RecordSetTarget(cmd); }
@@ -148,11 +149,12 @@ public sealed unsafe class PassRecorder : IDisposable
         Interlocked.Increment(ref inFlight);
         try
         {
-            if (!stopping) PresentWork();
+            if (!stopping) { FrameProfiler.PresentStart(); PresentWork(); }
         }
         finally
         {
             presentOriginal!(swapChain);
+            if (!stopping) FrameProfiler.PresentEnd();
             Interlocked.Decrement(ref inFlight);
         }
     }

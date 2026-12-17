@@ -538,7 +538,19 @@ clouds let through at the camera (`CloudShade`, probe byte 148, `CoreRenderer.Su
   `world += m_WindVector * sin(colour.g * 2 pi + m_WavingAnimTime) * colour.r * strength.x * m_WavingParam.x
   + m_UpVector * noise * 0.05 * colour.b * strength.x * m_WavingParam.y`. colour = the model's SECOND vertex colour (COLOR1);
   strength.x, time and noise = row 3 (x, y, z) of the object's 6 rows in `g_InstancingData`. `g_WavingParam` is 48 bytes:
-  wind (0), up (16), m_WavingParam (32). So the game has a wind: not yet read while running, nor whether it can be set.
+  wind (0), up (16), m_WavingParam (32).
+- **The game's sway while running** (GameWind.cs, hook on ImmediateContext.SetVertexShader, whose third argument lists
+  (address, rows) of every block the shader reads, as plain memory):
+  - Scenery is drawn in VIEW space: the camera block (59 rows, first 3 = world to view, v = row . (w, 1)) of the same draw
+    turns everything. The waving block's wind and up are view-space too (up = world up turned: it tilts with the camera's pitch).
+  - Waving block: 3 rows, found by its shape (row 1 a unit vector). Wind arrow 1.47 long in fair weather; strengths (1, 1, 0.2).
+    The game writes these blocks only when they change (the camera turns), so writing ours into them in the hook works.
+  - Instance block (198 rows = 33 objects x 6): rows 0-2 the object's model-to-view matrix, row 3 = (strength ~1, timer,
+    random, 1). Timers differ per object and run ~1.5 per second. A second block (132 rows, 4 per object) is last frame's.
+  - Not in EnvManager (searched its 0xBF0 bytes for the wind).
+- **Lumina keeps only the last vertex colour.** Scenery that sways has two (COLOR0 = layer blend in alpha, COLOR1 = sway), so
+  Lumina's Color was the sway colour and the second texture layer of those models (104 of 704 in Eastern La Noscea) showed
+  fully. WorldCapture.Colours reads both from the file now (usage 7, type 8 = 4 bytes).
 - The game's shaders also have a `g_WetnessParameter` (not looked into). In rain set by Weatherman the pier stayed dry: ours wet it (`AirInfo.w`, Core.hlsl), by one ray up.
 - **Rivers:** on models with river.shpk the uv's v axis runs downstream (v against the slope: 0.74 to 0.98 on 5 models from La
   Noscea and Norvrandt). water.shpk has no uv. `FindFlow` writes metres per second into the second uv of water.

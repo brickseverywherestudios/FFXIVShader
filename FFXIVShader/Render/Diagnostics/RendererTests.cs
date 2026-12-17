@@ -32,6 +32,8 @@ public sealed unsafe class RendererTests : IDisposable
     public Action<int>? Clouds;
     /// <summary>"core wind N": N metres per second whatever the weather; -1 = the weather's.</summary>
     public Action<int>? Wind;
+    /// <summary>"core sway 0|1": our copy's trees sway (1, the default) or stand still.</summary>
+    public Action<bool>? Sway;
     /// <summary>"core front N": a storm front N percent of the way here (0 = off).</summary>
     public Action<int>? Front;
     /// <summary>A test is replacing the picture: our normal effects stand down.</summary>
@@ -112,6 +114,9 @@ float4 PSMain(VsOut i) : SV_Target
                 else if (w.Length == 1 && w[0] == "motion") motionRequested = true;
                 else if (w.Length == 1 && w[0] == "lamps") DumpLamps?.Invoke();
                 else if (w.Length == 1 && w[0] == "shaders") DumpShaders?.Invoke();
+                else if (w.Length == 1 && w[0] == "waving") DumpWaving?.Invoke();
+                else if (w.Length == 2 && w[0] == "timing" && w[1] == "frame") TimeFrame?.Invoke();
+                else if (w.Length == 2 && w[0] == "timing" && w[1] == "window") OpenTimeline?.Invoke();
                 else if (w.Length == 3 && w[0] == "core" && int.TryParse(w[2], out var n)) SetCore(w[1], n);
             }
         }
@@ -122,6 +127,12 @@ float4 PSMain(VsOut i) : SV_Target
     public Action? DumpLamps { get; set; }
     /// <summary>"shaders": write one frame's pixel shaders, their blocks and draws to captures/shaders.txt.</summary>
     public Action? DumpShaders { get; set; }
+    /// <summary>"waving": write the small blocks the game hands its vertex shaders to captures/waving.txt (GameWind).</summary>
+    public Action? DumpWaving { get; set; }
+    /// <summary>"timing frame": time one frame piece by piece (FrameProfiler, captures/frame-timing-*.txt).</summary>
+    public Action? TimeFrame { get; set; }
+    /// <summary>"timing window": open the frame timeline.</summary>
+    public Action? OpenTimeline { get; set; }
 
     /// <summary>Switch the cut test; returns the result of the one that ended ("" if none was on).</summary>
     public string SetCut(int point)
@@ -159,6 +170,7 @@ float4 PSMain(VsOut i) : SV_Target
         else if (what == "wind") Wind?.Invoke(n);
         else if (what == "front") Front?.Invoke(n);
         else if (what == "flow") core.TestFlow = n == 1;
+        else if (what == "sway") Sway?.Invoke(n == 1);
         testFrames = 0;
         testClock.Restart();
     }

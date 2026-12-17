@@ -167,7 +167,7 @@ float4 PSMain(VsOut i) : SV_Target
         if (broken) return;
         try
         {
-            if (cut) Run(rtm);
+            if (cut) { try { Run(rtm); } finally { FrameProfiler.StepsDone(); } }
             // From here on the game would draw its see-through layer (hair edges, leaf edges) over ours, in its own light.
             if (cut && shownThisFrame) gameHair.SkipLayer = true;
         }
@@ -183,6 +183,7 @@ float4 PSMain(VsOut i) : SV_Target
 
     private void Run(RenderTargetManager* rtm)
     {
+        FrameProfiler.Step("checks: world, bridge, NVIDIA");
         var outdoors = SunState.Valid && SunState.Outdoors && !Settings.TestNoSky;
         var indoors = !outdoors && (SunState.Indoors || Settings.TestNoSky);
         if (!outdoors && !indoors) { Status = "Just arrived: finding out if this is a room or outdoors."; return; }
@@ -192,6 +193,7 @@ float4 PSMain(VsOut i) : SV_Target
         rt.ProcessPendingWorld();
         var world = rt.World;
         if (world?.Tlas == null) { Status = "Waiting for the world copy: " + rt.Capture.Status; return; }
+        if (!NvidiaFiles.Ready) { Status = "Waiting for NVIDIA's files: see the box at the top of this window."; return; }
         if (!streamline.Ready)
         {
             var luid = bridge.Device->GetAdapterLuid();
@@ -199,6 +201,7 @@ float4 PSMain(VsOut i) : SV_Target
         }
         if (pipeline == null) CreatePipeline(bridge);
 
+        FrameProfiler.Step("copy the game's G-buffer");
         var scene = RenderInfo.TextureAt(rtm, SceneOffset);
         var velocity = RenderInfo.TextureAt(rtm, VelocityOffset);
         var hairDepth = RenderInfo.TextureAt(rtm, HairDepthOffset);
@@ -212,6 +215,7 @@ float4 PSMain(VsOut i) : SV_Target
         uint w = fi.Distance.Width, h = fi.Distance.Height;
         EnsureTextures(bridge, w, h, fi, h0, h1, h2, velocity);
 
+        FrameProfiler.Step("hair distance, sky and hair copies");
         // 1. DX11: this frame's extra inputs.
         var hp = new HairParams { P11 = cam->ProjectionMatrix.M11, P22 = cam->ProjectionMatrix.M22, Near = cam->NearPlane };
         Span<nint> hairIn = stackalloc nint[] { FullscreenPass.Srv(hairDepth), FullscreenPass.Srv(h0) };
@@ -229,6 +233,7 @@ float4 PSMain(VsOut i) : SV_Target
         }
         finally { ctx->Release(); dev->Release(); }
 
+        FrameProfiler.Step("camera and settings");
         // 2. DX12: trace, then clean.
         var v = ViewOf(cam);
         if (!Matrix4x4.Invert(v, out var inv)) return;
@@ -252,6 +257,7 @@ float4 PSMain(VsOut i) : SV_Target
         p.LastY = new Vector4(lastVp.M12, lastVp.M22, lastVp.M32, lastVp.M42);
         p.LastW = new Vector4(lastVp.M14, lastVp.M24, lastVp.M34, lastVp.M44);
 
+        FrameProfiler.Step("hand over to DX12");
         var ready = bridge.SignalFromDx11();
         var list = bridge.Begin();
         var slot = bridge.CurrentSlot;
@@ -261,7 +267,9 @@ float4 PSMain(VsOut i) : SV_Target
         rt.Characters.CameraDistance = PhotoMode.Active || rt.Characters.HairPositions.Length == 0 ? 0 : Vector3.Distance(eye, rt.Characters.HairPositions[0]);
         GpuTimes.Init(bridge, bridge.TicksPerSecond);
         GpuTimes.Begin(list, slot);
+        FrameProfiler.Step("scene: characters, hair, others, trees");
         var tlas = rt.PrepareFrame(list);
+        FrameProfiler.Step("lamps, light settings, record the light");
         // Our hair only where the game's was really taken out of this frame (it isn't when it is off-screen either).
         overSky = true;
         var ownHair = rt.Characters.StrandsInScene && gameHair.Hidden;
@@ -311,6 +319,7 @@ float4 PSMain(VsOut i) : SV_Target
 
         const uint Uav = (uint)D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         GpuTimes.Mark(list, "light");
+        FrameProfiler.Step("NVIDIA clean-up (record)");
         var ok = s.View != 0 || streamline.Evaluate(list, frame, constants, new[]
         {
             (Streamline.Buffer.Input, (nint)colour.Resource12, Uav, w, h), (Streamline.Buffer.Output, (nint)result.Resource12, Uav, w, h),
@@ -322,8 +331,11 @@ float4 PSMain(VsOut i) : SV_Target
         Barrier(list, result.Resource12, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
         GpuTimes.Mark(list, "NVIDIA clean-up");
         GpuTimes.End(list);
+        FrameProfiler.Step("submit to the graphics card");
         var done = bridge.Submit(ready);
+        FrameProfiler.Step("DX11 waits for it");
         bridge.WaitInDx11(done);
+        FrameProfiler.Step("read back numbers");
         if (probeFence == 0 || bridge.IsDone(probeFence))
         {
             if (probeFence != 0) ReadNumbers();
@@ -335,6 +347,7 @@ float4 PSMain(VsOut i) : SV_Target
         var removed = bridge.Device->GetDeviceRemovedReason();
         if (removed.FAILED) { Fail($"the graphics card dropped our DX12 device (0x{(uint)removed.Value:X8}); restart the game"); return; }
 
+        FrameProfiler.Step("put our picture in (DX11)");
         // 3. DX11: our picture in place of the game's.
         var none = Vector4.Zero;
         Span<nint> composeIn = stackalloc nint[] { (nint)(s.View == 0 ? result : colour).View11.Srv, FullscreenPass.Srv(rtm->DepthStencil) };
@@ -446,7 +459,7 @@ float4 PSMain(VsOut i) : SV_Target
         Numbers = FormattableString.Invariant($"Brightest solid pixel {f[0]:G4}. Middle of the screen: picture {f[4]:G3} {f[5]:G3} {f[6]:G3}, distance {f[7]:G3}; ") +
                   FormattableString.Invariant($"light {f[8]:G3} {f[9]:G3} {f[10]:G3}, roughness {f[11]:F2}, material {f[15]:F0}; sun {f[12]:G3} {f[13]:G3} {f[14]:G3}; sky overhead {f[16]:G3} {f[17]:G3} {f[18]:G3}.") + CopyFit((uint*)f) +
                   (walkFrames == 0 ? "" : FormattableString.Invariant($" Moving ({walkFrames} frames): {walkGap / walkFrames:F1} mm, at worst {walkBad:F0}% too far apart.")) +
-                  FormattableString.Invariant($" Moment found in {RenderInfo.MomentsFound} frames, missed in {RenderInfo.MomentsMissed}. Lamps: {rt.Lamps.Used} of {rt.Lamps.Found}. Game water: {gameHair.Water.Drawn} draws, {gameHair.Water.Hidden} hidden; ours on {u[36]:N0} pixels. Sun through the clouds {SunThroughClouds:F2}. {rt.Crowd.Status} ") + GpuTimes.Text;
+                  FormattableString.Invariant($" Moment found in {RenderInfo.MomentsFound} frames, missed in {RenderInfo.MomentsMissed}. Lamps: {rt.Lamps.Used} of {rt.Lamps.Found}. Game water: {gameHair.Water.Drawn} draws, {gameHair.Water.Hidden} hidden; ours on {u[36]:N0} pixels. Sun through the clouds {SunThroughClouds:F2}. {rt.Crowd.Status} {rt.Sway.Status} ") + GpuTimes.Text;
     }
 
     private int walkFrames;

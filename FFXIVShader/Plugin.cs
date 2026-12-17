@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 using Dalamud.Game.Command;
 using Dalamud.Interface.Windowing;
@@ -37,6 +38,7 @@ public sealed class Plugin : IDalamudPlugin
     public MaterialView Materials { get; }
     public RendererTests Tests { get; }
     public HairDraws Hair { get; }
+    public GameWind GameWind { get; }
     public LensFlare Flare { get; }
     /// <summary>Our renderer: all light on everything solid (docs/renderer-plan.md).</summary>
     public CoreRenderer Core { get; }
@@ -45,6 +47,7 @@ public sealed class Plugin : IDalamudPlugin
 
     private readonly WindowSystem windowSystem = new("FFXIVShader");
     private readonly DebugWindow debugWindow;
+    public TimelineWindow Timeline { get; } = new();
 
     // Debug IPC, so other tools (or a DalamudMCP session) can query what we found.
     private readonly ICallGateProvider<string> ipcReport;
@@ -65,6 +68,9 @@ public sealed class Plugin : IDalamudPlugin
         Materials = new MaterialView();
         Hair = new HairDraws();
         Flare = new LensFlare();
+        GameWind = new GameWind();
+        Scene.Sway.Wind = GameWind;
+        NvidiaFiles.Init(Path.Combine(PluginInterface.GetPluginConfigDirectory(), "nvidia"));
         Core = new CoreRenderer(Configuration.Core, Scene, Volumetric, Hair, Path.Combine(PluginInterface.GetPluginConfigDirectory(), "nvidia"),
                                 Path.Combine(PluginInterface.GetPluginConfigDirectory(), "captures"));
         Tests = new RendererTests(Path.Combine(PluginInterface.GetPluginConfigDirectory(), "captures"), Core) 
@@ -72,10 +78,12 @@ public sealed class Plugin : IDalamudPlugin
             Master = on => Configuration.MasterEnabled = on,
             Front = n => Volumetric.Weather.TestFront = n,
             Wind = n => Volumetric.Wind.Test = n,
+            Sway = on => Scene.Sway.Enabled = on,
             Clouds = n => Volumetric.TestLook = n >= 1 && n <= WeatherClouds.ManualLooks.Length ? WeatherClouds.ManualLooks[n - 1].Look : null,
         };
         Hair.Lamps = new LampDump(Path.Combine(PluginInterface.GetPluginConfigDirectory(), "captures"));
         Tests.DumpLamps = Hair.Lamps.Ask;
+        Tests.DumpWaving = () => GameWind.DumpFile = System.IO.Path.Combine(PluginInterface.GetPluginConfigDirectory(), "captures", "waving.txt");
         Tests.DumpShaders = () => Hair.ShaderDumpFile = System.IO.Path.Combine(PluginInterface.GetPluginConfigDirectory(), "captures", "shaders.txt");
         PhotoMode.Enabled = Configuration.PhotoMode;
         RenderInfo.UseCameraSnapshot = Configuration.CameraSnapshot;
@@ -83,21 +91,47 @@ public sealed class Plugin : IDalamudPlugin
         {
             Recorder.BeforeSetTarget = cmd =>
             {
-                Tests.OnSetTarget(cmd);
-                if (Tests.Active) return;                   // a test shows the game alone
-                if (!Configuration.MasterEnabled) return;   // master switch off: the game's own picture
-                CharacterDump.OnSetTarget(cmd);
-                Hair.OnSetTarget((nint)(cmd->RenderTargetCount > 0 ? cmd->RenderTargets[0].Value : null));
-                Flare.OnSetTarget((nint)(cmd->RenderTargetCount > 0 ? cmd->RenderTargets[0].Value : null));
-                Core.OnSetTarget(cmd);                      // our renderer: replaces the solid picture before the water
-                Volumetric.OnSetTarget(cmd);                // sky, clouds, haze over it
-                Core.HairOverSky(cmd);                      // our hair in front of that sky
-                ToneMap.OnSetTarget(cmd);                   // the camera
-                WorldCheck.OnSetTarget(cmd);                // diagnostics, last: over the finished scene
-                Materials.OnSetTarget(cmd);
+                // Frame timing: our work at this switch is one stretch, named after the parts that did something.
+                var timing = FrameProfiler.Recording;
+                if (timing) FrameProfiler.Begin();
+                var mark = Stopwatch.GetTimestamp();
+                string? did = null;
+                void Took(string what)
+                {
+                    if (!timing) return;
+                    var now = Stopwatch.GetTimestamp();
+                    if (now - mark > Stopwatch.Frequency / 50000)                    // over 20 microseconds: it did something
+                    {
+                        did = did == null ? what : did + ", " + what;
+                        FrameProfiler.Child(what);
+                    }
+                    mark = now;
+                }
+                try
+                {
+                    Tests.OnSetTarget(cmd); Took("tests");
+                    if (Tests.Active) return;                   // a test shows the game alone
+                    if (!Configuration.MasterEnabled) return;   // master switch off: the game's own picture
+                    CharacterDump.OnSetTarget(cmd); Took("character dump");
+                    Hair.OnSetTarget((nint)(cmd->RenderTargetCount > 0 ? cmd->RenderTargets[0].Value : null)); Took("game hair");
+                    Flare.OnSetTarget((nint)(cmd->RenderTargetCount > 0 ? cmd->RenderTargets[0].Value : null)); Took("lens flare");
+                    Core.OnSetTarget(cmd); Took("light (ray tracing)");          // our renderer: replaces the solid picture before the water
+                    Volumetric.OnSetTarget(cmd); Took("sky, clouds, fog");       // sky, clouds, haze over it
+                    Core.HairOverSky(cmd); Took("hair over sky");                // our hair in front of that sky
+                    ToneMap.OnSetTarget(cmd); Took("camera (tone map)");         // the camera
+                    WorldCheck.OnSetTarget(cmd); Took("world check");            // diagnostics, last: over the finished scene
+                    Materials.OnSetTarget(cmd); Took("material view");
+                }
+                finally { if (timing) FrameProfiler.End(did ?? ""); }
             };
         }
         Recorder.BeforePresent = () =>
+        {
+            if (FrameProfiler.Recording) FrameProfiler.Begin();
+            try { EndOfFrame(); }
+            finally { if (FrameProfiler.Recording) FrameProfiler.End("end of frame (bookkeeping)"); }
+        };
+        void EndOfFrame()
         {
             CharacterDump.OnPresent();
             Scene.Characters.WatchHairParts(Hair.Seen);
@@ -118,10 +152,14 @@ public sealed class Plugin : IDalamudPlugin
             Scene.OnPresent();
             SunState.Update(Volumetric.Sun.CascadesLastFrame);   // after Volumetric counted this frame's cascades
             Viewer.Render();
-        };
+        }
+        FrameProfiler.Folder = Path.Combine(PluginInterface.GetPluginConfigDirectory(), "captures");
+        Tests.TimeFrame = FrameProfiler.Arm;
+        Tests.OpenTimeline = () => Timeline.IsOpen = true;
 
         debugWindow = new DebugWindow(this);
         windowSystem.AddWindow(debugWindow);
+        windowSystem.AddWindow(Timeline);
         debugWindow.IsOpen = Configuration.OpenDebugOnLoad;
 
         CommandManager.AddHandler(CommandName, new CommandInfo(OnCommand)
@@ -161,6 +199,8 @@ public sealed class Plugin : IDalamudPlugin
         Recorder.Dispose();
         Hair.Dispose();
         Flare.Dispose();
+        GameWind.Dispose();
+        FrameProfiler.Dispose();
         Viewer.Dispose();
         ToneMap.Dispose();
         // Everything that uses the shared DX12 bridge goes before Scene, which owns it.
@@ -172,8 +212,17 @@ public sealed class Plugin : IDalamudPlugin
         Scene.Dispose();
     }
 
+    private bool toldAboutNvidia;
+
     private void OnFrameworkUpdate(IFramework framework)
     {
+        // First start: NVIDIA's files are missing. Say so once, and open the window where they are fetched.
+        if (!toldAboutNvidia && Configuration.MasterEnabled && NvidiaFiles.Now is NvidiaFiles.State.Missing or NvidiaFiles.State.AwaitingConsent)
+        {
+            toldAboutNvidia = true;
+            ChatGui.Print("FFXIV Shader needs NVIDIA's Ray Reconstruction files, downloaded once from NVIDIA. The window that does it is open now (also /fxshader).");
+            debugWindow.IsOpen = true;
+        }
         RenderInfo.SnapshotCamera();
         Scene.Characters.SnapshotPose();
         Scene.Crowd.Wanted = Configuration.MasterEnabled;
@@ -183,6 +232,7 @@ public sealed class Plugin : IDalamudPlugin
         Volumetric.Weather.OnFrameworkUpdate(ClientState.TerritoryType, (float)framework.UpdateDelta.TotalSeconds);
         Volumetric.Wind.Update(Volumetric.Weather.Name, Configuration.Volumetric.WindSpeed, Configuration.Volumetric.WindDirection,
                                (float)framework.UpdateDelta.TotalSeconds, Volumetric.Weather.ZoneChanged);
+        GameWind.Set(Configuration.MasterEnabled ? Volumetric.Wind.Now.Speed : null);
         UpdatePlayerFocus();
         CharacterDump.OnFrameworkUpdate();
         SkyDump.OnFrameworkUpdate();
@@ -212,6 +262,8 @@ public sealed class Plugin : IDalamudPlugin
         var a = args.Trim();
         if (a.Equals("capture", System.StringComparison.OrdinalIgnoreCase))
             Recorder.Arm();
+        else if (a.Equals("timeline", System.StringComparison.OrdinalIgnoreCase) || a.Equals("profiler", System.StringComparison.OrdinalIgnoreCase))
+            Timeline.Toggle();
         else if (a.Equals("cut", System.StringComparison.OrdinalIgnoreCase))
         {
             // Milestone 1 test (docs/renderer-plan.md): solid surfaces magenta, to see what the game draws after us.

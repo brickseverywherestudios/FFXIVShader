@@ -5,8 +5,8 @@
     <!-- Manifest fields (see https://github.com/goatcorp/DalamudPackager/blob/827d88dc/DalamudPackager/DalamudPackager.cs#L420) -->
     <Author>brickseverywherestudios</Author>
     <Name>FFXIV Shader</Name>
-    <Punchline>World-space shader effects injected into the game's own frame, before the UI.</Punchline>
-    <Description>Experimental. Ray-traced shadows, bounce light and reflections, a physical sky with clouds that follow the weather, and a cinematic camera. Needs a graphics card with ray tracing.</Description>
+    <Punchline>Path-traced lighting, water, sky and weather for FFXIV. Development version; needs an NVIDIA RTX card.</Punchline>
+    <Description>Development version. Lights the world with its own path tracer (sun, sky, bounced light, shadows, reflections), cleaned up by NVIDIA DLSS Ray Reconstruction, which the plugin downloads from NVIDIA on first start after you accept NVIDIA's licence. Own water and rivers, layered clouds that follow the weather, moon and Milky Way, wind, rain and fog. Needs an NVIDIA RTX card; game upscaling on FSR 100% or off.</Description>
     <RepoUrl>https://github.com/brickseverywherestudios/FFXIVShader</RepoUrl>
     <Tags>graphics;shader;experimental</Tags>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>

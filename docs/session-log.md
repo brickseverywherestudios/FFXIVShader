@@ -24,14 +24,37 @@ Nothing from "While you were away" or "Before that, not committed" is committed 
   on the river bed too; slow rivers flow a little faster. Built, 0 errors; **you confirmed it flows right**. 27 ms per frame there with
   water over most of the screen (37 FPS before the change too, from your screen).
 - The weather worked out by the clock matched the game's at every change this afternoon (8 in a row).
+- **Committed** everything as `c9919d0` (local, not pushed).
+- **Leaves, banners and flags in the wind** (after the commit):
+  - The game's swaying now uses our wind (direction and strength by weather). Proved with an absurd test wind: the leaves
+    flew off the trees. Found on the way: the game hands these numbers over in camera space, so the wind is turned to the
+    camera before it goes in.
+  - Our 3D copy sways too: the swaying objects within 60 m each get a moving copy, moved with the game's formula and each
+    tree's own timer from the game's draws (matched by position), so shadows move with the leaves. 0.03-0.1 ms.
+  - Fixed on the way: on 104 models (palms, trees, baskets) the second texture layer always showed fully (Lumina gave us the
+    wrong vertex colour).
+  - **Not seen yet**: shadows of swaying trees in a forest; only measured in Wineport, where few sway nearby.
+  - Test order: `core sway 0|1` (our copy still / swaying).
+- **Frame timeline** (`/fxshader timeline`, or the debug window's "Frame timing" tab; `timing window` / `timing frame` in
+  run.txt): a micro-profiler-style window. Capture frame, then: history strip of the last 300 frames (captured one green),
+  graphics card and processor tracks in levels (game passes and our work; our parts; our DX12 steps and timers inside our
+  code), wheel = zoom, drag = move, double-click = zoom to a bar, right-click = fit; biggest-first lists; a text copy in
+  captures/frame-timing-*.txt. Seen working in game.
+- **One-click NVIDIA files** for testers: first start shows a box (and a chat line) that downloads NVIDIA's Streamline
+  2.14.16 package (276 MB) from NVIDIA's GitHub, checks its SHA-256, shows NVIDIA's licences, and only after "I accept"
+  unpacks the four files (each checked) and deletes the rest. Tested: unpacking and checking with the same package, offline;
+  your existing files are recognised and the renderer runs. **Not tested: the real download** (276 MB); a tester's first click is it.
+- **Your name removed** from the repository: one folder path in docs/handoff.md, also from the 18 unpushed commits
+  (rewritten; backup branch `backup-before-name-removal`, local only).
+- **First readings (Limsa/Wineport, 52-56 fps): the graphics card is the brake** (~18.5-19 ms a frame). Of it: our light
+  7-9 ms, NVIDIA clean-up 3.1 ms, our sky/clouds/fog 1.5 ms, the game's own drawing ~5 ms (Unk68 1.7-1.9 ms the largest).
+  The "6.6 ms of processor time" in our light step was the processor WAITING for the graphics card (a free frame slot,
+  0-4.8 ms) plus ~1.2-1.5 ms handing the game's queued drawing to the driver; our own processor work is small.
 
 ## Not done, and why
 
 1. **Dungeons and other dark places**: need you to enter one. The light there has only been seen in a simulation on the pier.
-2. **Leaves, banners and flags in the wind**: researched, not built. The game moves them on the graphics card, our 3D copy stands still, so their shadows would not match. First
-   step done: the game's formula is found (`findings.md`, "How the game sways leaves and flags"). Two jobs remain: give the game's wind our
-   direction and strength, and move our copy the same way. I stopped before that on purpose: it changes how the whole 3D scene is
-   updated every frame, and everything above should be looked at and committed first.
+2. **Leaves, banners and flags in the wind**: built, see below; needs your look in a forest.
 3. **Grass**: waiting for your decision (our own grass, or the game's).
 4. **Also open**: strand hair for other players, hats with the new hair, glowing weapons and spells at night, studio lights, looking from under water, snow that settles.
 

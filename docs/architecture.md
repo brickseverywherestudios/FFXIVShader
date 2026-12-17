@@ -51,9 +51,9 @@ Where our renderer can't run (indoors for now, or while loading) the game's pict
 - `Render/Scene`: `RtScene` (owns the DX12 bridge and the 3D copy, copies the world again after a zone change, the
   G-buffer copies), `WorldCapture` / `WorldAccel` (scenery), `GrassCapture`, `CharacterScene`, `CharacterModel`, `RaceDeformer` (your
   character, posed every frame), `CrowdScene` (everyone else), `StrandGrowth` / `StrandHair` (your hair strands), `LightCapture` (the game's lamps), `SunState`, `SunShadow`,
-  `WeatherClouds`.
+  `WeatherClouds`, `Wind` (one wind for clouds, waves and hair), `GameWind` (puts it into the game's swaying leaves, reads each tree's timer), `SwayScene` (sways our copy of the nearest trees), `LensFlare`.
 - `Render/Effects`: `VolumetricEffect` (+ `CloudShader`, `CloudNoise`), `ToneMapEffect` (+ `CinematicPost`).
-- `Render/Diagnostics`: views, dumps, and `RendererTests` (`/fxshader cut`, and orders from `captures/run.txt`:
+- `Render/Diagnostics`: views, dumps, `FrameProfiler` (one frame timed piece by piece; shown by `Windows/TimelineWindow`), and `RendererTests` (`/fxshader cut`, and orders from `captures/run.txt`:
   `core master 0|1`, `core view 0-10` (10 = our copy alone), `lamps`, `core paths N`, `core lightsoff 0|1`, `cut 0-2`, `motion`).
 - `Settings`: one class per part. Keep the `FFXIVShader` namespace: saved files name the classes by it.
 - `Shaders`: DX12 shaders, compiled at build time. DX11 shaders are text inside the effect's `.cs` file and compile in the
