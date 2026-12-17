@@ -38,6 +38,7 @@ public sealed partial class DebugWindow : Window
             plugin.Configuration.MasterEnabled = master;
             plugin.Configuration.Save();
         }
+        DrawSupportButton();
         DrawNvidia();
         DrawCore();
 

@@ -55,7 +55,16 @@ public sealed class Plugin : IDalamudPlugin
 
     public Plugin()
     {
-        Configuration = PluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
+        Configuration = PluginInterface.GetPluginConfig() as Configuration ?? new Configuration { Version = Configuration.Current };
+        if (Configuration.Version < 1)
+        {
+            // 0.0.2 shipped with the atmosphere and our camera off: our renderer waits for the atmosphere's sky, so new
+            // users saw almost nothing. Switch both on once, with the camera as tuned.
+            Configuration.Volumetric.Enabled = true;
+            Configuration.ToneEnabled = true;
+            Configuration.Tone = ToneSettings.Tested();
+        }
+        if (Configuration.Version < Configuration.Current) { Configuration.Version = Configuration.Current; Configuration.Save(); }
 
         Recorder = new PassRecorder(PluginInterface.GetPluginConfigDirectory());
         Viewer = new TextureViewer();

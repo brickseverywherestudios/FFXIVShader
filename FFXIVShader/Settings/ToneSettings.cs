@@ -69,6 +69,14 @@ public class ToneSettings
 
     public ToneSettings Clone() => (ToneSettings)MemberwiseClone();
 
+    /// <summary>What a fresh install starts with: the cinematic camera as tuned with our renderer (owner's settings, 2026-12-16).</summary>
+    public static ToneSettings Tested()
+    {
+        var t = Presets[0].Settings.Clone();
+        t.Exposure = 0.07f; t.Vignette = 0.09f; t.Bloom = 0f; t.DofStrength = 0.05f;
+        return t;
+    }
+
     public static readonly IReadOnlyList<(string Name, ToneSettings Settings)> Presets = new List<(string, ToneSettings)>
     {
         ("Cinematic (FF-style)", new ToneSettings

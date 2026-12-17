@@ -11,7 +11,7 @@ namespace FFXIVShader;
 [Serializable]
 public class VolumetricSettings
 {
-    public bool Enabled = false;
+    public bool Enabled = true;                 // our renderer needs its sky
 
     // --- Haze (shared density model: thick near the reference height, thinning with altitude) ---
     /// <summary>
@@ -59,24 +59,24 @@ public class VolumetricSettings
     public float CloudAmount = 1f;
     // CloudCoverage to CloudThickness and CloudShadow are used only when CloudsFollowWeather is off.
     /// <summary>Low clouds: how much of the sky is covered (0 = clear, 1 = overcast).</summary>
-    public float CloudCoverage = 0.5f;
+    public float CloudCoverage = 0.42f;
     /// <summary>Low clouds: 0 = flat sheets, 1 = towering heaps.</summary>
     public float CloudHeaps = 0.6f;
     /// <summary>Cover of the thin, torn layer in the middle and of the ice veils high up.</summary>
     public float CloudMiddle = 0.4f, CloudHigh = 0.5f;
     /// <summary>Thickness (extinction per world unit) inside a cloud.</summary>
     public float CloudDensity = 0.03f;
-    public float CloudThickness = 1000f;
+    public float CloudThickness = 600f;
     public float WindSpeed = 12f;
     /// <summary>Wind direction in degrees.</summary>
     public float WindDirection = 35f;
     /// <summary>How dark cloud shadows on the ground are (0 = none).</summary>
-    public float CloudShadow = 0.55f;
+    public float CloudShadow = 0.51f;
     /// <summary>Brightness of the sunlit haze (god rays through gaps in the clouds).</summary>
     public float SunRays = 1.0f;
 
     // --- Shadow lookup ---
-    public float ShadowBias = 0.0005f;
+    public float ShadowBias = 0.00089f;
 
     public VolumetricSettings Clone() => (VolumetricSettings)MemberwiseClone();
 

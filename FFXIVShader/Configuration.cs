@@ -7,6 +7,8 @@ namespace FFXIVShader;
 public class Configuration : IPluginConfiguration
 {
     public int Version { get; set; } = 0;
+    /// <summary>Settings saved before this version get <see cref="Upgrade"/>.</summary>
+    public const int Current = 1;
 
     /// <summary>Master switch: off = the game's own picture, untouched (for comparing). "/fxshader toggle".</summary>
     public bool MasterEnabled { get; set; } = true;
@@ -18,8 +20,8 @@ public class Configuration : IPluginConfiguration
     public bool OpenDebugOnLoad { get; set; } = true;
 
     /// <summary>Our tonemap + colour grading replaces the game's.</summary>
-    public bool ToneEnabled { get; set; } = false;
-    public ToneSettings Tone { get; set; } = ToneSettings.Presets[0].Settings.Clone();
+    public bool ToneEnabled { get; set; } = true;
+    public ToneSettings Tone { get; set; } = ToneSettings.Tested();
 
     public VolumetricSettings Volumetric { get; set; } = new();
     /// <summary>More light paths and finer clouds while the camera is still.</summary>

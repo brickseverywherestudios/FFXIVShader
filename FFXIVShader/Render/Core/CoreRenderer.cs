@@ -32,6 +32,8 @@ public sealed unsafe class CoreRenderer : IDisposable
     public string Status { get; private set; } = "Off.";
     /// <summary>Numbers from the graphics card: the brightest solid pixel and the middle of the screen.</summary>
     public string Numbers { get; private set; } = "";
+    /// <summary>The size our light is traced at (the game's 3D resolution), for the support report.</summary>
+    public string TracedSize { get; private set; } = "not yet";
     public float Brightest { get; private set; }
     /// <summary>0..1: how much of the sun our clouds let through at the camera, followed softly.</summary>
     public float SunThroughClouds { get; private set; } = 1;
@@ -213,6 +215,7 @@ float4 PSMain(VsOut i) : SV_Target
         if (cam == null || fi == null || scene == null || velocity == null || hairDepth == null || h0 == null || h1 == null || h2 == null)
         { Status = "Skipped: a texture is missing."; return; }
         uint w = fi.Distance.Width, h = fi.Distance.Height;
+        TracedSize = $"{w}x{h}";
         EnsureTextures(bridge, w, h, fi, h0, h1, h2, velocity);
 
         FrameProfiler.Step("hair distance, sky and hair copies");
