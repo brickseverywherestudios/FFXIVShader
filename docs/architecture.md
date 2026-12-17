@@ -52,9 +52,9 @@ Where our renderer can't run (indoors for now, or while loading) the game's pict
   G-buffer copies), `WorldCapture` / `WorldAccel` (scenery), `GrassCapture`, `CharacterScene`, `CharacterModel`, `RaceDeformer` (your
   character, posed every frame), `CrowdScene` (everyone else), `StrandGrowth` / `StrandHair` (your hair strands), `LightCapture` (the game's lamps), `SunState`, `SunShadow`,
   `WeatherClouds`.
-- `Render/Effects`: `VolumetricEffect` (+ `CloudNoise`), `ToneMapEffect` (+ `CinematicPost`).
+- `Render/Effects`: `VolumetricEffect` (+ `CloudShader`, `CloudNoise`), `ToneMapEffect` (+ `CinematicPost`).
 - `Render/Diagnostics`: views, dumps, and `RendererTests` (`/fxshader cut`, and orders from `captures/run.txt`:
-  `core master 0|1`, `core view 0-9`, `lamps`, `core paths N`, `core lightsoff 0|1`, `cut 0-2`, `motion`).
+  `core master 0|1`, `core view 0-10` (10 = our copy alone), `lamps`, `core paths N`, `core lightsoff 0|1`, `cut 0-2`, `motion`).
 - `Settings`: one class per part. Keep the `FFXIVShader` namespace: saved files name the classes by it.
 - `Shaders`: DX12 shaders, compiled at build time. DX11 shaders are text inside the effect's `.cs` file and compile in the
   game, so a mistake in one shows up only there ("Init failed").

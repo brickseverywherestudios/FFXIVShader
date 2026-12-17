@@ -147,35 +147,29 @@ public sealed partial class DebugWindow : Window
                     if (ImGui.Button(name + "##clouds"))
                     {
                         s.CloudsEnabled = true;
-                        s.CloudCoverage = look.Coverage; s.CloudDensity = look.Density;
+                        s.CloudCoverage = look.Coverage; s.CloudHeaps = look.Heaps; s.CloudMiddle = look.Middle; s.CloudHigh = look.High;
+                        s.CloudDensity = look.Density;
                         s.CloudThickness = look.Thickness; s.CloudShadow = look.Shadow;
                         cfg.Save();
                     }
                 }
-                Slider("Coverage##cl", ref s.CloudCoverage, 0f, 1f, w, cfg);
+                Slider("Low clouds##cl", ref s.CloudCoverage, 0f, 1f, w, cfg);
+                Slider("Low clouds: flat sheets .. tall heaps##cl", ref s.CloudHeaps, 0f, 1f, w, cfg);
+                Slider("Middle layer (thin, torn)##cl", ref s.CloudMiddle, 0f, 1f, w, cfg);
+                Slider("High ice veils##cl", ref s.CloudHigh, 0f, 1f, w, cfg);
                 ImGui.SetNextItemWidth(w);
                 ImGui.SliderFloat("Thickness inside clouds##cl", ref s.CloudDensity, 0.002f, 0.2f, "%.3f", ImGuiSliderFlags.Logarithmic);
                 SaveWhenDone(cfg);
-                Slider("Layer depth##cl", ref s.CloudThickness, 100f, 2500f, w, cfg);
+                Slider("Height of the tallest low clouds##cl", ref s.CloudThickness, 100f, 2500f, w, cfg);
                 Slider("Cloud shadows on the ground##cl", ref s.CloudShadow, 0f, 1f, w, cfg);
             }
-            Slider("Cloud base (above camera)##cl", ref s.CloudBottom, -200f, 2000f, w, cfg);
-            Slider("Cloud size##cl", ref s.CloudScale, 500f, 10000f, w, cfg);
-            Slider("Sunlight on clouds##cl", ref s.CloudSunLight, 0f, 4f, w, cfg);
-            Slider("Skylight on clouds##cl", ref s.CloudAmbient, 0f, 3f, w, cfg);
-            ImGui.SetNextItemWidth(w);
-            ImGui.SliderFloat("God-ray haze (air below the clouds)##cl", ref s.RayHaze, 0f, 0.002f, "%.5f", ImGuiSliderFlags.Logarithmic);
-            SaveWhenDone(cfg);
-            Slider("God-ray brightness##cl", ref s.SunRays, 0f, 5f, w, cfg);
-            Slider("God-ray haze height##cl", ref s.RayHazeHeight, 100f, 4000f, w, cfg);
-            Slider("Fade towards the horizon##cl", ref s.CloudFade, 2000f, 40000f, w, cfg);
-            Slider("Wind speed##cl", ref s.WindSpeed, 0f, 100f, w, cfg);
+            Slider("God rays (1 = normal)##cl", ref s.SunRays, 0f, 5f, w, cfg);
+            Slider("Wind strength (clouds, waves, hair)##cl", ref s.WindSpeed, 0f, 100f, w, cfg);
             Slider("Wind direction##cl", ref s.WindDirection, 0f, 360f, w, cfg);
-            ImGui.SetNextItemWidth(w);
-            ImGui.SliderInt("Cloud quality (steps)##cl", ref s.CloudSteps, 16, 192);
-            SaveWhenDone(cfg);
             Slider("Our sky vs the game's##sky", ref s.SkyMix, 0f, 1f, w, cfg);
             Slider("Sun disk##sky", ref s.SunDisk, 0f, 4f, w, cfg);
+            Slider("Moon size (0 = the game's moon)##sky", ref s.MoonSize, 0f, 8f, w, cfg);
+            if (ImGui.Checkbox("Always a full moon##sky", ref s.AlwaysFullMoon)) cfg.Save();
             ImGui.TreePop();
         }
 

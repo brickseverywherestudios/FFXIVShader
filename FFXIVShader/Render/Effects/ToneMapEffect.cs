@@ -139,7 +139,13 @@ float3 HableCurve(float3 x)
 }
 float3 Hable(float3 c) { return saturate(HableCurve(c * 2.0) / HableCurve(11.2.xxx)); }
 
-float Noise(float2 p) { return frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715)))); }
+// Really random, 0..1 (an ordered pattern shows as fine diagonal lines in the sky).
+float Noise(float2 p)
+{
+    uint h = (uint)(int)floor(p.x) * 73856093u ^ (uint)(int)floor(p.y) * 19349663u ^ Frame * 83492791u;
+    h ^= h >> 13; h *= 0x5bd1e995u; h ^= h >> 15; h *= 0x27d4eb2du; h ^= h >> 16;
+    return (h & 0xFFFFFF) / 16777216.0;
+}
 
 float3 SatVibrance(float3 c)
 {
@@ -175,10 +181,18 @@ float4 PSMain(VsOut i) : SV_Target
         float3 c = float3(Src.SampleLevel(LinearSamp, i.uv - dir, 0).r, src.g, Src.SampleLevel(LinearSamp, i.uv + dir, 0).b);
         c = max(c, 0);
         c = lerp(c, max(BloomTex.SampleLevel(LinearSamp, i.uv, 0).rgb, 0) / 6, Bloom);
+        // Our picture: in the dark the eye loses colour, and what is left looks bluish; lamp light keeps its colour.
+        if (Pad > 0.5)
+        {
+            float dim = dot(c, LumaW);
+            c = lerp(c, dim * float3(0.80, 1.0, 1.42), 0.45 * (1 - smoothstep(0.004, 0.06, dim)));
+        }
         float metered = ExposureTex.Load(int3(0, 0, 0)).r;                 // log2 of the scene's average brightness
         // Our picture: the eye adapts, but not all the way, or night would look like day. From a sunny street (about
         // 2^-1) down, only half the difference is made up: our moonlit night ends up about 2 stops darker.
         if (Pad > 0.5) metered = -1 + (metered + 1) * 0.5;
+        // Below a dim street the eye gains little more: night is dark, and lamps don't blow up into white balls.
+        if (Pad > 0.5) metered = max(metered, -1.6 + (metered + 1.6) * 0.45);
         float exposure = AutoExposure > 0.5 ? 0.18 / exp2(metered) : 1;
         c *= clamp(exposure, 1e-4, 1e4) * ExposureScale * WhiteBalance;
         c = SatVibrance(c);

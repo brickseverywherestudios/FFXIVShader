@@ -36,6 +36,7 @@ public sealed unsafe class VolumetricEffect : IDisposable
 
     /// <summary>The cloud look for the game's current weather (updated on the game thread).</summary>
     public WeatherClouds Weather { get; } = new();
+    public Wind Wind { get; } = new();
 
     private readonly FullscreenPass marchPass, compositePass, checkPass, shrinkFirstPass, shrinkPass;
     private readonly FullscreenPass cloudPass, cloudTemporalPass;
@@ -44,6 +45,8 @@ public sealed unsafe class VolumetricEffect : IDisposable
     private readonly OwnTexture calib = new(DXGI_FORMAT_R16G16B16A16_FLOAT);
     private readonly CloudNoise noise = new();
     private readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
+    // The clouds drift on from the time of day, so that every session has another sky.
+    private readonly double skyStart = DateTime.UtcNow.TimeOfDay.TotalSeconds;
     private int cloudFrame, historyIndex;
     private nint shapeSrv, detailSrv; // cloud noise volumes, once uploaded
     private bool calibValid, historyValid;
@@ -80,17 +83,19 @@ public sealed unsafe class VolumetricEffect : IDisposable
         public float TexelX, TexelY; public int FirstLevel; public float Pad0;
         // Sky and clouds.
         public float Time, CloudCoverage, CloudDensity, CloudBottom;
-        public float CloudThickness, CloudScale, CloudSunLight, CloudAmbient;
-        public float WindX, WindZ, SkyMix, CloudShadow;
-        public float SunIntensity, CloudFade, SunDisk, Frame;
-        public int CloudSteps, Flags, Reset; public float BeamStrength;
+        public float CloudThickness; public Vector3 Unused2;
+        public float DriftX, DriftZ, SkyMix, CloudShadow;
+        public float SunIntensity, MoonSize, SunDisk, Frame;
+        public int Unused4, Flags, Reset; public float BeamStrength;
         public Vector4 PrevView0, PrevView1, PrevView2; // last frame's world -> view rotation, as rows for dot()
         public Vector4 VisibleSun; // xyz = direction to the visible sun/moon (world), w = 1 if known
         public float Daylight;     // 1 = day (the sun is the visible body), 0 = night (the moon)
         public Vector3 PrevCamPos; // last frame's camera position (re-projecting the rays on terrain)
-        public float RayHaze, RayHazeHeight, CloudBlend, CloudNoClamp;
+        public float Fog, CamRaise, CloudBlend, CloudNoClamp;
         public Vector4 ShadowLight; // xyz = towards the light that casts shadows (SunState.ToVisibleBody), w = 1 if the game's cascades are here
         public Vector4 CloudMap;    // the cloud shadow map: world x, z of its centre, its size, 0
+        public Vector4 CloudKinds;  // low clouds: 0 sheets .. 1 heaps; cover of the middle layer; cover of the high layer
+        public Vector4 Front;       // the next weather's clouds: where they come from (x, z), metres to their edge, their cover (-1 = none)
     }
 
     private const int FlagClouds = 1, FlagSky = 2, FlagFalling = 8, FlagRealAir = 16;
@@ -112,17 +117,19 @@ cbuffer Params : register(b0)
     float3 AmbientColor; float Pad2;
     float TexelX; float TexelY; int FirstLevel; float Pad0;
     float Time; float CloudCoverage; float CloudDensity; float CloudBottom;
-    float CloudThickness; float CloudScale; float CloudSunLight; float CloudAmbient;
-    float WindX; float WindZ; float SkyMix; float CloudShadow;
-    float SunIntensity; float CloudFade; float SunDisk; float Frame;
-    int CloudSteps; int Flags; int Reset; float BeamStrength;
+    float CloudThickness; float3 Unused2;
+    float DriftX; float DriftZ; float SkyMix; float CloudShadow;
+    float SunIntensity; float MoonSize; float SunDisk; float Frame;
+    int Unused4; int Flags; int Reset; float BeamStrength;
     float4 PrevView0; float4 PrevView1; float4 PrevView2;
     float4 VisibleSun;   // direction to the visible sun/moon (world), w = 1 if known (EnvManager + 0x690)
     float Daylight;      // 1 = day (sun), 0 = night (moon): our sky and sun disk only by day
     float3 PrevCamPos;
-    float RayHaze; float RayHazeHeight; float CloudBlend; float CloudNoClamp;   // temporal blend; photo mode
+    float Fog; float CamRaise; float CloudBlend; float CloudNoClamp;   // temporal blend; photo mode
     float4 ShadowLight;  // towards the shadow-casting light (world); w = 1 when the game's shadow cascades are bound
     float4 CloudMap;     // the cloud shadow map: world x, z of its centre, its size
+    float4 CloudKinds;   // low clouds: 0 sheets .. 1 heaps; cover of the middle layer; cover of the high layer
+    float4 Front;        // the next weather's clouds: where they come from (x, z), metres to their edge, their cover (-1 = none)
 };
 static const int FlagClouds = 1, FlagSky = 2, FlagFalling = 8, FlagRealAir = 16;
 // Copies of the game's per-cascade constants (rows 0-2: view -> atlas u, v, depth; row 6: distance range) and sun data.
@@ -240,7 +247,6 @@ SamplerState WrapSamp : register(s2);
 static const float EarthR = 6360, AtmoR = 6420;                 // km
 static const float3 BetaR = float3(5.8e-3, 13.5e-3, 33.1e-3);   // Rayleigh scattering per km
 static const float BetaM = 8e-3;                                // Mie scattering per km (clear air; higher = wider sun glare)
-static const float PlanetR = 40000;                             // cloud-layer curvature radius (world units)
 
 float2 RaySphere(float3 o, float3 d, float r)
 {
@@ -329,6 +335,100 @@ float3 SkyRadiance(float3 dir, float3 sunDir)
     return SunIntensity * (sumR * BetaR * phaseR + sumM * BetaM * phaseM + fill * SkyFill * saturate((sunDir.y + 0.1) / 0.4));
 }
 
+// ---------------------------------------------------------------- our night sky
+float MHash(float3 p) { p = frac(p * 0.3183099 + float3(0.1, 0.23, 0.37)); p *= 17; return frac(p.x * p.y * p.z * (p.x + p.y + p.z)); }
+float MNoise(float3 x)
+{
+    float3 c = floor(x), f = x - c; f = f * f * (3 - 2 * f);
+    return lerp(lerp(lerp(MHash(c), MHash(c + float3(1, 0, 0)), f.x), lerp(MHash(c + float3(0, 1, 0)), MHash(c + float3(1, 1, 0)), f.x), f.y),
+                lerp(lerp(MHash(c + float3(0, 0, 1)), MHash(c + float3(1, 0, 1)), f.x), lerp(MHash(c + float3(0, 1, 1)), MHash(c + 1), f.x), f.y), f.z);
+}
+float MFbm(float3 p) { float s = 0, a = 0.5; [unroll] for (int i = 0; i < 5; i++) { s += a * MNoise(p); p = p * 2.03 + 7.1; a *= 0.5; } return s; }
+
+// Turns with the moon across the sky, so stars rise and set.
+float3 StarFrame(float3 d)
+{
+    float3 moon = VisibleSunW();
+    float a = atan2(moon.y, moon.x), s = sin(a), c = cos(a);
+    d = float3(d.x * c + d.y * s, d.y * c - d.x * s, d.z);
+    return float3(d.x, d.y * 0.8 - d.z * 0.6, d.y * 0.6 + d.z * 0.8);
+}
+
+// d in the star frame. rgb = light of the Milky Way, a = 0..1 how deep in the band (more faint stars there).
+float4 MilkyWay(float3 d)
+{
+    static const float3 pole = normalize(float3(0.45, 0.35, 0.82));
+    static const float3 core = normalize(cross(pole, float3(0.25, 1, 0.1)));
+    float lat = dot(d, pole), along = dot(normalize(d - pole * lat), core);          // 1 = towards the centre
+    float3 bent = d + 0.16 * (float3(MNoise(d * 3.1 + 4), MNoise(d * 3.1 + 14), MNoise(d * 3.1 + 24)) - 0.5);
+    float bulge = exp(-(1 - along) * 3.2);
+    float wide = lerp(0.10, 0.21, bulge);
+    float latBent = dot(bent, pole);
+    float band = exp(-latBent * latBent / (wide * wide));
+    if (band < 0.004) return 0;
+    float billow = MFbm(bent * 7), fine = MFbm(bent * 23 + 9);
+    // Dust in front of it: torn dark lanes along the middle, with arms reaching out.
+    float lane = latBent + 0.07 * (MFbm(d * 4.3 + 31) - 0.5);
+    float dust = exp(-lane * lane / 0.0021) * smoothstep(0.30, 0.62, MFbm(bent * float3(9, 9, 9) + 51) + 0.15);
+    dust = max(dust, 0.75 * exp(-latBent * latBent / 0.015) * smoothstep(0.52, 0.70, MFbm(bent * 12 + 77)));
+    float light = band * (0.30 + 1.7 * bulge) * (0.25 + 1.2 * billow * billow * 1.8) * (0.7 + 0.6 * fine);
+    float3 colour = lerp(float3(0.62, 0.76, 1.12), float3(1.25, 0.88, 0.58), saturate(bulge * 1.6) * (0.6 + 0.6 * billow));
+    float glow = smoothstep(0.50, 0.72, MFbm(bent * 11 + 3)) * band * (1 - bulge * 0.5);           // red clouds where stars are born
+    float3 sum = colour * light * lerp(1, float3(0.16, 0.11, 0.09), saturate(dust)) + float3(1.0, 0.28, 0.42) * glow * 0.10;
+    return float4(sum, saturate(band * (0.5 + bulge) * (1 - 0.8 * dust)));
+}
+
+// One layer of stars: a grid on the six sides of a cube, at most one star per cell.
+float3 StarLayer(float3 d, float cells, float chance, float strength, float pixel, float seed)
+{
+    float3 a = abs(d);
+    float side = a.x > a.y && a.x > a.z ? (d.x > 0 ? 0 : 1) : a.y > a.z ? (d.y > 0 ? 2 : 3) : (d.z > 0 ? 4 : 5);
+    float3 q = side < 2 ? d.yzx : side < 4 ? d.zxy : d.xyz;
+    float2 uv = atan(q.xy / abs(q.z)) * (4 / 3.14159265);                                             // -1..1, even cells
+    float2 at = uv * cells, cell = floor(at);
+    float3 id = float3(cell, side * 17 + seed);
+    if (MHash(id + 0.5) > chance) return 0;
+    float angle = 3.14159265 / 4 / cells;                                                             // size of a cell
+    float margin = min(1.6 * pixel / angle, 0.45);
+    float2 spot = lerp(margin, 1 - margin, float2(MHash(id + 7.3), MHash(id + 13.9)));
+    float away = length(at - cell - spot) * angle / pixel;                                            // in pixels
+    float size = MHash(id + 3.7);
+    float bright = strength * 0.05 / (0.04 + size * size * size * 3 + size * 0.35);                                        // few bright ones, many faint
+    float heat = MHash(id + 21.1);
+    float3 colour = heat < 0.18 ? float3(1.15, 0.78, 0.52) : heat < 0.5 ? float3(1.06, 0.97, 0.86) : float3(0.80, 0.92, 1.22);
+    float twinkle = 1 + 0.28 * sin(Time * (3 + 5 * heat) + size * 60) * (0.4 + 0.6 * saturate(1 - VisibleSunW().y));
+    float body = exp(-away * away * 1.1) + 0.05 * saturate(bright * 2 - 0.5) * exp(-away * 0.9);       // the brightest have a small halo
+    return colour * bright * twinkle * body;
+}
+
+// The whole night sky without moon and clouds. stars: 0 = only what is soft (for reflections and light).
+float3 NightDome(float3 dir, float pixel, bool stars)
+{
+    float3 moon = VisibleSunW();
+    float3 up = normalize(float3(dir.x, max(dir.y, 0.02), dir.z));
+    // Moonlight makes the same blue sky as sunlight, only faint; and the sun below the horizon still lights the dusk.
+    float3 sky = NightSky() * lerp(0.75, 0.32, smoothstep(0, 0.6, up.y));
+    sky += SkyRadiance(up, moon) * LightScale() * float3(0.007, 0.010, 0.016) * (1 - 0.75 * smoothstep(0.75, 1, dot(up, moon)));
+    float dusk = 1 - smoothstep(0.05, 0.42, moon.y);
+    if (dusk > 0)
+    {
+        float towards = saturate(0.5 - 0.5 * dot(normalize(dir.xz + 1e-4), normalize(moon.xz + 1e-4)));
+        float low = exp(-up.y * 5);
+        sky += dusk * dusk * (float3(0.020, 0.045, 0.080) * (0.4 + 0.6 * low) + float3(0.34, 0.15, 0.06) * low * low * towards * towards);
+    }
+    float clear = smoothstep(0.10, 0.50, moon.y) * smoothstep(0.0, 0.25, dir.y);      // stars come out after dusk and sink into haze
+    if (clear > 0)
+    {
+        float3 d = StarFrame(dir);
+        float4 way = MilkyWay(d);
+        sky += way.rgb * 0.17 * clear;
+        if (stars)
+            sky += clear * (StarLayer(d, 18, 0.28, 1.3, pixel, 1) + StarLayer(d, 60, 0.35, 0.30, pixel, 2) +
+                            StarLayer(d, 190, 0.10 + 0.75 * way.a, 0.11, pixel, 3));
+    }
+    return sky;
+}
+
 // The sky's light from all around (what lights clouds and haze besides the sun): our sky by day, the night sky at night.
 float3 AverageSky()
 {
@@ -338,224 +438,23 @@ float3 AverageSky()
     return lerp(NightSky(), SkyRadiance(side, sun) * LightScale(), day);
 }
 
-// Cloud layer height fraction (0 = base, 1 = top) of a world point, on a gently curved layer around the camera.
-float CloudHeightFrac(float3 p)
-{
-    float3 centre = InvView3.xyz - float3(0, PlanetR, 0);
-    return (length(p - centre) - PlanetR - CloudBottom) / CloudThickness;
-}
-
-// Cloud density (extinction per world unit) at a world point, shaped the Nubis way (Schneider):
-// base shape = Perlin-Worley pushed by Worley fBm; a cumulus height profile; coverage cuts it so only
-// the densest parts survive (sharp, defined edges); detail noise erodes those edges into cauliflower
-// billows at the top and wisps at the base. detail = false gives the cheap coarse shape.
-static const float EdgeWidth = 0.2;   // how quickly density rises inside the cloud edge (smaller = crisper)
-float Remap(float v, float lo, float hi, float newLo, float newHi) { return newLo + (v - lo) / max(hi - lo, 1e-5) * (newHi - newLo); }
-
-float CloudDensityAt(float3 p, bool detail)
-{
-    float hf = CloudHeightFrac(p);
-    if (hf <= 0 || hf >= 1) return 0;
-    float3 wind = float3(WindX, 0, WindZ) * Time;
-    float3 q = (p + wind) / CloudScale;
-    float hq = hf * CloudThickness / CloudScale;
-    float3 sp = float3(q.x, hq, q.z) + float3(0.1, 0, 0.05) * hf;          // slight lean with height
-
-    // Where in the sky there are clouds: very low-frequency noise as a weather map (+-0.3 coverage). The
-    // variation shrinks with the coverage, so a clear sky really is clear and clouds can fade out to nothing.
-    float weather = ShapeNoise.SampleLevel(WrapSamp, float3(q.x * 0.13, 0.31, q.z * 0.13), 0).r;
-    float coverage = saturate(CloudCoverage + (weather - 0.5) * 0.6 * saturate(CloudCoverage * 3));
-
-    // Base shape (noise channels are normalised to 0..1): Perlin-Worley, broken up by Worley fBm.
-    float4 n = ShapeNoise.SampleLevel(WrapSamp, sp, 0);
-    float fbm = n.g * 0.625 + n.b * 0.25 + n.a * 0.125;
-    float base = n.r - (1 - fbm) * 0.3;
-
-    // Cumulus profile: rounded base over the bottom 8%, full in the middle, tapering to round tops.
-    float profile = saturate(Remap(hf, 0.0, 0.08, 0, 1)) * saturate(Remap(hf, 0.35, 1.0, 1, 0));
-
-    // Coverage keeps only the densest parts (so about that fraction of the sky has cloud), with
-    // defined edges; density then rises quickly towards the cores.
-    float c = saturate(Remap(base * profile, 1 - coverage, 1 - coverage + EdgeWidth, 0, 1));
-    if (detail && c > 0)
-    {
-        float3 dn = DetailNoise.SampleLevel(WrapSamp, sp * 9.3 + float3(0, -Time * 0.002, 0), 0).rgb;
-        float dfbm = dn.r * 0.625 + dn.g * 0.25 + dn.b * 0.125;
-        float erode = lerp(dfbm, 1 - dfbm, saturate(hf * 6));             // wisps low, billows high
-        c = saturate(Remap(c, erode * 0.45, 1, 0, 1));
-    }
-    return c * CloudDensity;
-}
-
-// Distance along a ray from the camera where it enters / leaves the cloud layer.
-bool CloudSpan(float3 dir, out float t0, out float t1)
-{
-    float3 o = float3(0, PlanetR, 0);                 // camera relative to the layer's centre
-    float2 inner = RaySphere(o, dir, PlanetR + CloudBottom);
-    float2 outer = RaySphere(o, dir, PlanetR + CloudBottom + CloudThickness);
-    t0 = 0; t1 = 0;
-    if (CloudBottom > 0) { t0 = inner.y; t1 = outer.y; }                 // below the clouds
-    else if (CloudBottom + CloudThickness > 0) { t0 = 0; t1 = outer.y; } // inside them
-    else                                                                  // above them
-    {
-        if (outer.x <= 0) return false;
-        t0 = outer.x;
-        t1 = inner.x > 0 ? inner.x : outer.y;
-    }
-    return t1 > t0;
-}
-
-// Shadow of the clouds on a world point: march a few samples up through the layer towards the sun.
-float CloudShadowAt(float3 p, float3 sunW)
-{
-    if (sunW.y < 0.02) return 1;
-    float od = 0;
-    float hf0 = CloudHeightFrac(p);
-    float toBase = max(0, -hf0) * CloudThickness / sunW.y;
-    float through = CloudThickness / sunW.y;
-    [unroll] for (int k = 0; k < 4; k++)
-        od += CloudDensityAt(p + sunW * (toBase + (k + 0.5) / 4 * through), false) * through / 4;
-    return exp(-od);
-}
-
-// Sun radiance reaching the clouds (reddened at sunset), in game units. HG() is scaled so even
-// scattering = 1, hence the 1/(4 pi).
-float3 CloudSunColour(float3 sunW)
-{
-    return SunTransmittance(sunW, (CloudBottom + CloudThickness * 0.5) / 1000 + 0.5) * SunIntensity * LightScale()
-         * CloudSunLight * 0.55 / (4 * 3.14159265);
-}
-
-// Sun rays: sunlight scattered by the air between the camera and the cloud base, missing wherever the
-// clouds shadow it, so light streams through the gaps. Thin air that thins out with height.
-// God rays: a layer of hazy air (thinning with height) between the camera and the cloud base, lit by the
-// sun wherever the clouds above let it through and dimming whatever is behind it. Lit columns glow,
-// shadowed ones stay dark: crepuscular rays. Returns the light added; airT = how much of the
-// background still shows through.
-float3 SunBeams(float3 dirW, float3 sunW, float sceneDist, float jitter, out float airT)
-{
-    airT = 1;
-    if (RayHaze <= 0) return 0;
-    // Over the sky only a few km: the game's sky already contains its own distant atmosphere.
-    float len = min(sceneDist, sceneDist > 1e5 ? 4000 : 16000);
-    float c0, c1;
-    if (CloudBottom > 0 && dirW.y > 0 && CloudSpan(dirW, c0, c1)) len = min(len, c0);
-    float3 sunLight = CloudSunColour(sunW) * BeamStrength * lerp(0.3, 1, Daylight);
-    float3 ambient = AverageSky() * 0.35;
-    float mu = dot(dirW, sunW);
-    float phase = lerp(HG(mu, 0.5), 1, 0.3);                      // a soft glow towards the sun, visible from the side
-    bool sunUpHere = sunW.y > 0.02;
-    float dt = len / 40;
-    float3 L = 0;
-    [loop] for (int k = 0; k < 40; k++)
-    {
-        float t = (k + jitter) * dt;
-        float h = dirW.y * t;                                        // height above the camera
-        float sigma = RayHaze * min(exp(-h / max(RayHazeHeight, 10)), 3);   // denser in valleys, thin aloft
-        float stepT = exp(-sigma * dt);
-        float lit = sunUpHere ? CloudShadowAt(InvView3.xyz + dirW * t, sunW) : 0;
-        L += airT * (sunLight * phase * lit + ambient) * (1 - stepT);
-        airT *= stepT;
-    }
-    return L;
-}
 ";
 
-    // Clouds, pass 1 (half resolution): ray-march the cloud layer along each view ray.
-    // Output: rgb = light scattered towards the camera (game units), a = transmittance.
-    // The cloud layer along one view ray: rgb = light scattered towards the eye (game units), a = transmittance.
-    // Shared by the screen clouds and the sky map the path tracer lights the world with.
-    private const string CloudMarch = @"
-float4 MarchCloudLayer(float3 dirW, float sceneDist, float jitter, int steps)
-{
-    float t0, t1;
-    float3 sunW = VisibleSunW();
-    // From below, a cloud layer can't be seen under the horizon (only its far side, through the planet).
-    bool hasSpan = CloudSpan(dirW, t0, t1) && !(CloudBottom > 0 && dirW.y < 0);
-    t1 = min(min(t1, sceneDist), t0 + 30000);
-    if (!hasSpan || t1 <= t0) return float4(0, 0, 0, 1);
-
-    float3 sunLight = CloudSunColour(sunW);
-    float3 ambient = AverageSky() * CloudAmbient;
-    float mu = dot(dirW, sunW);
-    // Phase: a moderate forward lobe (silver lining) plus a back lobe, never a blinding spike.
-    float phase = lerp(HG(mu, 0.6), HG(mu, -0.25), 0.5);
-    float lightScale = CloudThickness / 600;
-
-    // Two speeds: big steps through empty air on the coarse shape; once inside a cloud, step back and
-    // march 3x finer with the detailed shape, until a few empty samples in a row.
-    float dtCoarse = max((t1 - t0) / steps, 4);
-    float dtFine = dtCoarse / 3;
-    float3 cam = InvView3.xyz;
-    float3 L = 0;
-    float T = 1;
-    float firstHit = -1;
-    float t = t0 + jitter * dtCoarse;
-    bool fine = false;
-    int empty = 0;
-    [loop] for (int it = 0; it < 320 && t < t1; it++)
-    {
-        float3 p = cam + dirW * t;
-        if (!fine)
-        {
-            if (CloudDensityAt(p, false) > 0) { fine = true; empty = 0; t = max(t0, t - dtCoarse * 0.67); }
-            else t += dtCoarse;
-            continue;
-        }
-        float dens = CloudDensityAt(p, true);
-        if (dens <= 0)
-        {
-            if (++empty > 5) fine = false;
-            t += dtFine;
-            continue;
-        }
-        empty = 0;
-        if (firstHit < 0) firstHit = t;
-
-        // Self-shadowing: march towards the sun, growing steps, plus one far sample.
-        float od = 0, lt = 0;
-        [unroll] for (int k = 0; k < 6; k++)
-        {
-            float len = (12 << k) * lightScale;
-            lt += len * 0.5;
-            od += CloudDensityAt(p + sunW * lt, k < 2) * len;
-            lt += len * 0.5;
-        }
-        // Light inside the cloud, two parts:
-        //  - direct sunlight, which dies off quickly with depth (Beer's law), with powder-darkened edges;
-        //  - light scattered many times, which doesn't: water droplets absorb almost nothing, so a thick cloud
-        //    still passes about 1 / (1 + 0.75 (1 - g) depth) of it (two-stream approximation, g = 0.85).
-        //    Without this, cloud bases came out darker than the blue sky behind them.
-        float powder = 1 - exp(-od * 2 - dens * dtFine * 4);
-        float direct = exp(-od) * lerp(1, powder, saturate(0.5 - 0.5 * mu) * 0.8 + 0.2) * phase;
-        float scattered = 0.8 / (1 + 0.1125 * od);
-        float hf = CloudHeightFrac(p);
-        float3 ambientHere = ambient * lerp(0.55, 1.0, saturate(hf * 1.2));        // bases see less sky
-        float3 S = sunLight * (direct + scattered) + ambientHere;
-        float stepT = exp(-dens * dtFine);
-        L += T * S * (1 - stepT);                                          // energy-conserving step
-        T *= stepT;
-        if (T < 0.01) break;
-        t += dtFine;
-    }
-    // Far clouds fade into the sky (aerial perspective).
-    float fade = firstHit > 0 ? exp(-firstHit / max(CloudFade, 100)) : 1;
-    return float4(L * fade, lerp(1, T, fade));
-}
-";
-
-    private const string CloudHlsl = Common + CloudCommon + CloudMarch + @"
+    // Clouds, pass 1 (half resolution): the cloud layers and the sun beams along each view ray.
+    private const string CloudHlsl = Common + CloudCommon + CloudShader.Source + @"
 float4 PSMain(VsOut i) : SV_Target
 {
     float d = Depth.SampleLevel(PointSamp, i.uv, 0);
     float sceneDist = d > 0 ? length(ViewPos(i.uv)) : 1e9;
     float3 dirW = normalize(ToWorldDir(ViewRay(i.uv)));
     float3 sunW = VisibleSunW();
-    float jitter = frac(52.9829189 * frac(dot(i.pos.xy + Frame * 5.588238, float2(0.06711056, 0.00583715))));
+    // Where between two steps to look: another place every frame, spread so that a few frames together cover the step
+    // evenly (moving the pattern instead left a diagonal hatching).
+    float jitter = frac(52.9829189 * frac(dot(i.pos.xy, float2(0.06711056, 0.00583715))) + fmod(Frame, 64) * 0.61803399);
     float airT;
     float3 beams = SunBeams(dirW, sunW, sceneDist, jitter, airT);
 
-    float4 c = MarchCloudLayer(dirW, sceneDist, jitter, clamp(CloudSteps, 8, 256));
+    float4 c = MarchClouds(dirW, sceneDist, jitter, false);
     return float4(beams + airT * c.rgb, airT * c.a);                       // air in front of the clouds
 }";
 
@@ -590,7 +489,7 @@ float4 PSMain(VsOut i) : SV_Target
 }";
 
     // The sky map and sun light for CoreRenderer.
-    private const string SkyEnvHlsl = Common + CloudCommon + CloudMarch + @"
+    private const string SkyEnvHlsl = Common + CloudCommon + CloudShader.Source + @"
 float4 PSMain(VsOut i) : SV_Target
 {
     float phi = (i.uv.x - 0.5) * 6.2831853, theta = i.uv.y * 3.14159265;
@@ -598,10 +497,10 @@ float4 PSMain(VsOut i) : SV_Target
     float3 visW = VisibleSunW();
     float day = smoothstep(-0.04, 0.08, visW.y) * Daylight;
     float3 up = normalize(float3(dir.x, max(dir.y, 0.02), dir.z));
-    float3 sky = lerp(NightSky(), SkyRadiance(up, visW) * LightScale(), day);
+    float3 sky = day < 1 ? lerp(lerp(NightSky(), NightDome(up, 1, false) * 1.2, 1 - Daylight), SkyRadiance(up, visW) * LightScale(), day) : SkyRadiance(up, visW) * LightScale();
     if ((Flags & FlagClouds) != 0 && dir.y > 0.01)
     {
-        float4 c = MarchCloudLayer(dir, 1e9, 0.5, 48);
+        float4 c = MarchClouds(dir, 1e9, 0.5, true);
         sky = sky * c.a + c.rgb;
     }
     if (dir.y < 0) sky *= lerp(1, 0.35, saturate(-dir.y * 8));
@@ -612,28 +511,23 @@ float4 PSMain(VsOut i) : SV_Target
     // same units as the sky map, after the atmosphere (red and dim at sunset) and the clouds above the camera.
     // Day: physically consistent with our sky (same model, same calibration to the game's brightness). Night:
     // the moon, MoonToSky times as bright as the game's night sky.
-    private const string SunLightHlsl = Common + CloudCommon + @"
-static const float MoonToSky = 3;
+    private const string SunLightHlsl = Common + CloudCommon + CloudShader.Source + @"
 float4 PSMain(VsOut i) : SV_Target
 {
-    float3 visW = VisibleSunW();
-    float3 sun = visW.y > 0 ? SunTransmittance(visW, 0.3) * SunIntensity * LightScale() : 0;
-    float3 moon = MoonToSky * 3.14159265 * Luma(NightSky()) * float3(0.8, 0.88, 1.0);
-    float3 E = lerp(moon, sun, Daylight);   // clouds: per surface, from the cloud shadow map
-    return float4(max(E, 0), 1);
+    return float4(max(BodyLight(VisibleSunW(), 0.3), 0), 1);          // clouds: per surface, from the cloud shadow map
 }";
 
     // Cloud shadows as a map (R32F, 512x512, CloudMapSize world units around the camera, seen from above):
     // how much sunlight the clouds let through to the ground at each spot, at the camera's height. The lighting
     // (relight, path tracer) dims the SUN with it, instead of darkening the finished picture.
-    private const string CloudMapHlsl = Common + CloudCommon + @"
+    private const string CloudMapHlsl = Common + CloudCommon + CloudShader.Source + @"
 float4 PSMain(VsOut i) : SV_Target
 {
     if ((Flags & FlagClouds) == 0) return 1;
     float2 xz = CloudMap.xy + (i.uv - 0.5) * CloudMap.z;
     return CloudShadowAt(float3(xz.x, InvView3.y, xz.y), VisibleSunW()).xxxx;
 }";
-    public const float CloudMapSize = 8000;
+    public const float CloudMapSize = 16000;
     private readonly FullscreenPass cloudMapPass = new("Cloud shadow map", CloudMapHlsl, sizeof(Params), FullscreenPass.WriteAll());
     private readonly OwnTexture cloudMap = new(DXGI_FORMAT_R32_FLOAT);
     private bool cloudMapValid;
@@ -644,7 +538,7 @@ float4 PSMain(VsOut i) : SV_Target
     // How bright our light is: constants of ours, never measured from the game (docs/renderer-plan.md, rule 1). One
     // number for all colours of sky and sun, chosen so that water and effects, which the game still draws, fit in.
     private const float SkyScale = 0.4f;
-    private static readonly Vector3 NightSky = new(0.040f, 0.064f, 0.110f);   // moonlight follows from it
+    private static readonly Vector3 NightSky = new(0.016f, 0.026f, 0.048f);   // moonlight follows from it
 
     private readonly FullscreenPass skyEnvPass, sunLightPass;
     private readonly OwnTexture skyEnv = new(DXGI_FORMAT_R16G16B16A16_FLOAT), sunLight = new(DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -796,6 +690,69 @@ float3 FallingDrops(float2 uv, float3 here)
     return n > 0 ? max(here - sum / n, 0) : 0;
 }
 
+// ---------------------------------------------------------------- our moon (only looked up inside its disc)
+// Height of craters of one size: a bowl with a raised rim. bright: fresh ones have light rims.
+float MCraters(float3 p, inout float bright)
+{
+    float3 c = floor(p); float h = 0;
+    [unroll] for (int k = 0; k < 27; k++)
+    {
+        float3 o = float3(k % 3, (k / 3) % 3, k / 9) - 1, id = c + o;
+        float size = 0.12 + 0.36 * MHash(id + 31.7);
+        float3 at = id + 0.25 + 0.5 * float3(MHash(id), MHash(id + 11.3), MHash(id + 23.1));
+        float d = length(p - at) / size;
+        h += (smoothstep(0.55, 0.95, d) - 1) * 0.6 * (d < 0.95) + 0.5 * exp(-(d - 1) * (d - 1) * 40);
+        bright += 0.25 * exp(-(d - 1) * (d - 1) * 14) * (MHash(id + 47.9) > 0.6);
+    }
+    return h;
+}
+// The game's sky without its moon: from left and right of it, at the same height. Of a few spots the darkest (no stars).
+float3 BesideMoon(float3 dir, float3 right, float3 here)
+{
+    float x = dot(dir, right), weight = 0;
+    float3 sum = 0;
+    [unroll] for (int side = -1; side <= 1; side += 2)
+    {
+        float3 least = 1e6;
+        [unroll] for (int k = 0; k < 4; k++)
+        {
+            float3 to = normalize(dir + right * (side * (0.16 + k * 0.006) - x));
+            float3 v = float3(dot(to, InvView0.xyz), dot(to, InvView1.xyz), dot(to, InvView2.xyz));
+            if (v.z > -0.05) continue;
+            float2 uv = float2(v.x * P11, -v.y * P22) / -v.z * 0.5 + 0.5;
+            if (any(uv < 0) || any(uv > 1) || Depth.SampleLevel(PointSamp, uv, 0) > 0) continue;
+            float3 c = Scene.SampleLevel(LinearSamp, uv, 0).rgb;
+            if (Luma(c) < Luma(least)) least = c;
+        }
+        if (least.x > 1e5) continue;
+        float w = max(0.16 + side * x, 0.01);
+        sum += least * w; weight += w;
+    }
+    return weight > 0 ? sum / weight : min(here, NightSky());
+}
+// p: place on the disc (-1..1). rgb = how bright it looks, lit from its phase (0 = new, pi = full).
+float3 MoonSurface(float2 p, float phase)
+{
+    float3 n = float3(p, sqrt(saturate(1 - dot(p, p))));
+    float bright = 0, unused = 0;
+    float seas = smoothstep(0.47, 0.60, MFbm(n * 1.7 + float3(3.2, 1.7, 5.1)) + 0.10 * MNoise(n * 9) + 0.05 * (n.x < 0));
+    float e = 0.02;
+    float3 tx = normalize(cross(float3(0, 1, 0.01), n)), ty = cross(n, tx);
+    float h0 = MCraters(n * 4.5, bright) + 0.5 * MCraters(n * 11 + 5, bright);
+    float hx = MCraters((n + tx * e) * 4.5, unused) + 0.5 * MCraters((n + tx * e) * 11 + 5, unused);
+    float hy = MCraters((n + ty * e) * 4.5, unused) + 0.5 * MCraters((n + ty * e) * 11 + 5, unused);
+    float3 rough = normalize(n - (tx * (hx - h0) + ty * (hy - h0)) / e * 0.028 * (1 - 0.6 * seas));
+    // One young crater with rays, like Tycho.
+    float3 young = normalize(float3(-0.12, -0.68, 0.72));
+    float away = acos(clamp(dot(n, young), -1, 1));
+    float3 side = n - young * dot(n, young);
+    float rays = pow(saturate(MNoise(normalize(side + 1e-4) * 6 + 2)), 3) * 1.6 * exp(-away * 2.6) * smoothstep(0.05, 0.12, away) + exp(-away * away * 160) * 0.5;
+    float3 colour = lerp(float3(0.92, 0.90, 0.86), float3(0.42, 0.43, 0.46), seas) * (0.82 + 0.36 * MFbm(n * 12)) + 0.22 * bright * (1 - 0.6 * seas) + 0.35 * rays;
+    float3 sun = normalize(float3(sin(phase), 0.12, -cos(phase)));
+    float lit = pow(saturate(dot(rough, sun)), 0.55) * smoothstep(-0.02, 0.10, dot(n, sun));     // dust sends light back: hardly darker at the rim
+    return colour * (lit + 0.012 * float3(0.7, 0.85, 1.1));                                       // the night side: light from the planet
+}
+
 float4 PSMain(VsOut i) : SV_Target
 {
     float d = Depth.SampleLevel(PointSamp, i.uv, 0);
@@ -822,6 +779,38 @@ float4 PSMain(VsOut i) : SV_Target
         if ((Flags & FlagFalling) != 0) falling = FallingDrops(i.uv, scene);
         float3 ours = (SkyRadiance(dirW, visW) + SunTransmittance(visW, 0.3) * SunIntensity * disk) * LightScale();
         scene = lerp(scene, ours, saturate(SkyMix) * day);
+
+        // Night: our own sky. (Dusk in the game's: still as bright as a lamp while sea and land are dark, so it is dimmed.)
+        float night = 1 - Daylight, ownNight = saturate(SkyMix * 1.25);          // 0 where the game's sky is something special
+        if (night > 0)
+        {
+            float3 right = normalize(cross(visW, float3(0, 1, 0))), up = cross(right, visW);
+            float away = acos(min(mu, 1));
+            if (ownNight < 1)
+            {
+                if (MoonSize > 0 && away < 0.15) scene = lerp(scene, BesideMoon(dirW, right, scene), night * (1 - smoothstep(0.10, 0.15, away)));     // without the game's moon
+                scene *= 1 - 0.4 * night * (1 - smoothstep(0.15, 0.6, visW.y));
+            }
+            if (ownNight > 0) scene = lerp(scene, NightDome(dirW, 2 / (Height * P22), true), night * ownNight);
+
+            // Our moon in the place of the game's. Its glow lies in the air around it.
+            if (MoonSize > 0 && mu > 0.9)
+            {
+                float2 spot = float2(dot(dirW, right), dot(dirW, up)) / sin(MoonSize);
+                float r = length(spot), soft = 2 / (Height * P22 * sin(MoonSize));
+                // Low: warm, through much air.
+                float3 tint = pow(SunTransmittance(visW, 0.3) / max(SunTransmittance(float3(0, 1, 0), 0.3), 1e-3), 0.45) * float3(0.97, 0.98, 1.0);
+                float full = 0.35 + 0.65 * saturate(0.5 - 0.5 * cos(CloudKinds.w));
+                float3 around = tint * full * (0.050 * exp(-max(away - MoonSize, 0) * 60) + 0.008 * exp(-away * 14));
+                scene += around * night;
+                if (r < 1 + 2 * soft)
+                {
+                    float2 turned = float2(spot.x * 0.906 - spot.y * 0.423, spot.x * 0.423 + spot.y * 0.906);
+                    float3 face = MoonSurface(turned / max(r, 1), CloudKinds.w) * tint * 1.5 + around * 0.5;
+                    scene = lerp(scene, face, night * (1 - smoothstep(1 - soft, 1 + soft, r)));
+                }
+            }
+        }
     }
 
     // Clouds in front of whatever is behind them.
@@ -846,12 +835,30 @@ float4 PSMain(VsOut i) : SV_Target
         float day = smoothstep(-0.04, 0.08, visW.y) * Daylight;
         float3 horizonDir = normalize(float3(dirW.x, max(dirW.y, 0.03), dirW.z));
         float3 horizon = SkyRadiance(horizonDir, visW) * LightScale();
-        float3 airSky = (1 - T) * lerp(AmbientColor * AmbientIntensity * brightness * 2, horizon * AmbientIntensity, day);
+        float3 airSky = (1 - T) * lerp(NightSky() * 0.9 * AmbientIntensity, horizon * AmbientIntensity, day);
         float3 airSun = (sunNear + (TNear - T) * phase * Intensity * sunDim) * sunUp * brightness * 2;
         haze = airSky + airSun;
     }
 
-    return float4(scene * T + haze, 1);
+    scene = scene * T + haze;
+
+    // The weather's fog, and the veil of rain and snow: lies low (fades with height), drifts in banks, and glows with the light
+    // that comes through the clouds, most towards the sun or moon.
+    if (Fog > 0)
+    {
+        const float top = 55;
+        float rise = dirW.y * dist / top;
+        float od = Fog * dist * (abs(rise) < 1e-3 ? 1 : (1 - exp(-clamp(rise, -6, 50))) / rise);
+        float3 at = InvView3.xyz + dirW * min(dist, 70);
+        od *= 0.65 + 0.7 * MFbm(float3((at.x - DriftX * 0.2) / 38, at.y / 14, (at.z - DriftZ * 0.2) / 38));
+        float day = smoothstep(-0.04, 0.08, visW.y) * Daylight, mu = dot(dirW, visW);
+        float3 sunE = SunTransmittance(visW, 0.3) * SunIntensity * LightScale() * lerp(0.15, 0.55, saturate(Fog * 100)) * saturate(visW.y * 3 + 0.15);
+        float3 moonE = Luma(NightSky()) * float3(0.8, 0.88, 1.0) * 1.2;
+        float3 lightE = lerp(moonE, sunE, day);
+        float3 glow = lightE * (0.055 + 0.45 * Phase(mu, 0.72)) + AverageSky() * lerp(0.9, float3(0.50, 0.46, 0.42), day);
+        scene = lerp(glow * lerp(1, 1.3, day), scene, exp(-od));
+    }
+    return float4(scene, 1);
 }";
 
     private const string CheckHlsl = Common + @"
@@ -895,13 +902,18 @@ float4 PSMain(VsOut i) : SV_Target
     private bool Ready => marchPass.Ready && compositePass.Ready && checkPass.Ready && shrinkFirstPass.Ready && shrinkPass.Ready &&
                           cloudPass.Ready && cloudTemporalPass.Ready && device != null;
 
+    /// <summary>For tests: this look whatever the weather (null = off; not saved).</summary>
+    public volatile WeatherClouds.Look? TestLook;
+
     /// <summary>The cloud look in use: the weather's, or the manual sliders.</summary>
     private WeatherClouds.Look CloudLook()
     {
         var s = Settings;
-        if (!s.CloudsFollowWeather) return new WeatherClouds.Look(s.CloudCoverage, s.CloudDensity, s.CloudThickness, s.CloudShadow, 1, 1);
+        if (TestLook is { } test) return test;
+        if (!s.CloudsFollowWeather) return new WeatherClouds.Look(s.CloudCoverage, s.CloudHeaps, s.CloudMiddle, s.CloudHigh, s.CloudDensity, s.CloudThickness, s.CloudShadow, 1);
         var look = Weather.Current;
-        return look with { Coverage = look.Coverage * Math.Clamp(s.CloudAmount, 0f, 2f) };
+        var amount = Math.Clamp(s.CloudAmount, 0f, 2f);
+        return look with { Coverage = look.Coverage * amount, Middle = look.Middle * amount, High = look.High * amount };
     }
 
     /// <summary>Render thread, from the DoSetTargetCommand hook, BEFORE the game performs the switch.</summary>
@@ -964,32 +976,31 @@ float4 PSMain(VsOut i) : SV_Target
             HeightOffset = s.HeightOffset,
             AmbientIntensity = Math.Max(0f, s.AmbientIntensity),
             AmbientColor = s.AmbientColor,
-            Time = (float)clock.Elapsed.TotalSeconds,
+            Time = (float)(skyStart + clock.Elapsed.TotalSeconds),
             CloudCoverage = Math.Clamp(look.Coverage, 0f, 1f),
             CloudDensity = Math.Max(0f, look.Density),
-            CloudBottom = s.CloudBottom,
+            CloudBottom = 800,
+            CloudKinds = new Vector4(Math.Clamp(look.Heaps, 0f, 1f), Math.Clamp(look.Middle, 0f, 1f), Math.Clamp(look.High, 0f, 1f), SunState.MoonPhase(s.AlwaysFullMoon)),
+            CloudMap = cloudMapValid ? CloudMapParams : Vector4.Zero,      // last frame's, for the sun beams
             CloudThickness = Math.Max(20f, look.Thickness),
-            CloudScale = Math.Max(100f, s.CloudScale),
-            CloudSunLight = Math.Max(0f, s.CloudSunLight * look.Light),
-            CloudAmbient = Math.Max(0f, s.CloudAmbient),
-            WindX = s.WindSpeed * MathF.Cos(s.WindDirection * MathF.PI / 180),
-            WindZ = s.WindSpeed * MathF.Sin(s.WindDirection * MathF.PI / 180),
+            DriftX = Wind.Now.CloudDrift.X,
+            DriftZ = Wind.Now.CloudDrift.Y,
             SkyMix = Math.Clamp(s.SkyMix * look.Sky, 0f, 1f),
             CloudShadow = Math.Clamp(look.Shadow, 0f, 1f),
             SunIntensity = 20f,
-            CloudFade = Math.Max(100f, s.CloudFade),
+            MoonSize = Math.Clamp(s.MoonSize, 0f, 8f) * 0.5f * MathF.PI / 180,
             SunDisk = Math.Max(0f, s.SunDisk),
             Frame = cloudFrame % 1024,
-            CloudSteps = Math.Clamp(PhotoMode.Active ? s.CloudSteps * 2 : s.CloudSteps, 8, 256),
             CloudBlend = PhotoMode.Active ? 1f / Math.Clamp(PhotoMode.StillFrames, 8, 256) : 0.12f,
             CloudNoClamp = PhotoMode.Converging ? 1 : 0,
             BeamStrength = Math.Max(0f, s.SunRays),
             PrevView0 = prevView0, PrevView1 = prevView1, PrevView2 = prevView2,
             VisibleSun = ReadVisibleSun(),
             Daylight = ReadDaylight(),
+            CamRaise = Weather.CameraRaise,
+            Front = TestLook == null && s.CloudsFollowWeather ? Weather.Front(Wind.Now.Speed) : new Vector4(0, 0, 0, -1),
+            Fog = SunState.Outdoors ? Math.Max(look.Fog, 0f) : 0,
             PrevCamPos = prevCamPos,
-            RayHaze = Math.Max(0f, s.RayHaze),
-            RayHazeHeight = Math.Max(10f, s.RayHazeHeight),
             ShadowLight = new Vector4(SunState.ToVisibleBody, 0),
         };
         if (cam != null)
@@ -1092,7 +1103,7 @@ float4 PSMain(VsOut i) : SV_Target
     {
         var s = Settings;
         // Where there are no clouds at all (the moon, special battle skies), skip the work.
-        var clouds = s.CloudsEnabled && mp.CloudCoverage > 0.001f && noise.TryGet(device, out shapeSrv, out detailSrv);
+        var clouds = s.CloudsEnabled && mp.CloudCoverage + mp.CloudKinds.Y + mp.CloudKinds.Z > 0.001f && noise.TryGet(device, out shapeSrv, out detailSrv);
 
         // Our light's scale, as a 2x1 texture the sky shaders read: [0] the night sky's colour, [1] the scale.
         if (calib.Width != 2 || calib.Height != 1)
@@ -1120,7 +1131,7 @@ float4 PSMain(VsOut i) : SV_Target
         cl.Reset = historyValid ? 0 : 1;
         Span<nint> cloudIn = stackalloc nint[]
         {
-            depthSrv, atlas, depthSrv, depthSrv, depthSrv, depthSrv, depthSrv, depthSrv, depthSrv, (nint)calib.Srv, shapeSrv, detailSrv,
+            depthSrv, atlas, depthSrv, depthSrv, depthSrv, depthSrv, depthSrv, depthSrv, cloudMapValid ? (nint)cloudMap.Srv : depthSrv, (nint)calib.Srv, shapeSrv, detailSrv,
         };
         if (!cloudPass.Draw(cloudRaw, cloudIn, &cl, cbs)) { Status = "Cloud pass: " + cloudPass.Error; return false; }
         var prev = cloudHistory[historyIndex];

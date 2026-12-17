@@ -396,6 +396,32 @@ From the 5-output shaders, checked in game against `gBuffers[2]`. Everything lin
   Rule: in a hook, never go past a count the game gives, and copy from addresses we found ourselves with
   ReadProcessMemory, which fails instead of crashing.
 
+## Water (2026-12-16)
+
+- The game draws its water after our cut, in two kinds of passes. First small ones (wave maps, depth; about 40 single
+  draws), then the visible water: one draw per water surface (32 in Middle La Noscea by a river), with water.shpk or
+  river.shpk. Those shaders read "g_WaterParameter" (19 rows, 304 bytes: waves, sizes, reflection settings) and
+  "g_AmbientParam" (10 rows); no other shader reads both. Skipping just those draws takes the water out cleanly: the
+  riverbed shows, lit by us (`HairDraws.HideWater`, order "core nowater 1").
+- The kernel's shader entries (`PVShader.ResourceEntry`) carry the game's own block numbers (0x32 = g_WaterParameter that
+  day), not name hashes; block sizes are what is stable.
+- Water shader pictures: wave maps (2), whitecaps, wavelets (2), caustics (3D), distortion, noise, fresnel, refraction
+  and reflection maps; material block of 11 or 30 rows (river / sea).
+- The game uses river.shpk for lakes too (one was a "river" 1744 m long). Open width = 2 x area / length.
+- Ours: 44 waves summed in the shader, sized by wind and fetch (JONSWAP peak, Cox-Munk steepness). Waves smaller than a pixel
+  become scatter in the reflection, not detail: that is what removes rows and shimmer far away. The clean-up smears waves
+  unless the motion vectors run with the main waves.
+- What floats (lily pads) lies a hair UNDER the game's water surface: less than 4 cm counts as above ours.
+- Our water must write its own depth into the game's before our picture goes in: else haze is computed for the bottom, and open
+  sea in front of the sky gets none (a black strip at the horizon).
+- The game bends flat waters upwards along beaches so that they lie on the sand (Costa del Sol: level 9.04, edge up to 10.02), and
+  cuts one sea into several materials. We flatten those edges when loading (`FlattenWater`) and measure fetch per height, over
+  all materials.
+- In water a few millimetres deep a ray started under the surface starts under our copy of the sand and sees only deep water
+  (a dark blue band): start it above the surface where it is shallow.
+- A function put between `[RootSignature]` and `main` takes the attribute: "root signature failed 0x80004005".
+- Order "shaders": one frame's pixel shaders with their blocks and draws, to captures/shaders.txt.
+
 ## Grass (2026-12-16)
 
 Files per zone, in `<zone>/grass/` next to `bgplate`. Read offline; feet are within 0.05-0.1 m of the terrain (s1f1).
@@ -469,7 +495,66 @@ matched) and they stayed with ray-traced shadows off: they were the new cloud sh
 (dense clouds block the sun completely) and sampled from a coarse 256x256 / 8 km grid. Now 512x512, four soft taps,
 and the weather look's cloud-shadow strength (0.15-0.45) as before.
 
+## Lens flare and sun glare (2026-12-16)
+
+Both are the game's, drawn after our sky, and know nothing of our clouds. `LensFlare.cs` fades both by how much sun our
+clouds let through at the camera (`CloudShade`, probe byte 148, `CoreRenderer.SunThroughClouds`).
+
+- **Flare (rainbow dots):** `LensFlareVS/PS.shcd`, 200 quads. One function draws it (pattern in `LensFlare.cs`); it
+  multiplies the colour (+0x58) by the strength (+0x50) of its object.
+- **Glare (pink disc at the sun):** measured by reading the sun's pixel after every pass. A pass that reads `Unk270` paints
+  a reddish sun into `Unk260`, it is smeared through `Unk268` and back, then added to `Unk68` (+5.6 on a sky of 0.5).
+  It only respects solid things. Not the game's sky (no sun in it) and not its bloom (zero there).
+
+## Light of a place, and the dark (2026-12-16)
+
+- **EnvState + 0x20** (EnvManager + 0x78): three colours set by the area's designers: daylight, night light, an even extra
+  (0 outdoors). Seen in dumps: day 1.4 / 1.37 / 1.33, night 0.28 / 0.34 / 0.40. Places without a sky (no sun shadows ever)
+  used to get lamps only, so black between lamps. Now `SunState.PlaceLight()` (colours from there, brightness clamped by us)
+  comes back from everything a path meets first, so corners stay dark. The log names the colours of each such place.
+- **Night was flat** because our night sky was about as strong as the moon and the lamps. `NightSky` is 2.5x darker,
+  moonlit clouds darker and bluer (`CloudLight`), haze follows the night sky, the camera lifts very dark scenes less, and the
+  eye loses some colour in the dark (`ToneMapEffect`).
+- **Lantern halos:** the game's glow goes G-buffer glow + `Unk270` -> `Unk280` -> blur -> `Unk298` -> `Unk260` -> scene. It added
+  2.7x the lantern's own light. `LensFlare.Glow` dims `Unk280` in the dark (0.15 at night, 0.3 without a sky, 1 by day).
+- Test: `core nosky 1` lights any place as if it had no sky.
+
+## Our moon (2026-12-16)
+
+- Drawn in the sky shader (`MoonSurface` in `VolumetricEffect.cs`) where the game's moon is (opposite the sun). The game's moon
+  and its glow reach about 7 degrees; `BesideMoon` covers them with the sky left and right of them at the same height.
+- Phase: 32 game days of 70 minutes, a new one every 4 (`SunState.MoonPhase`); default is always full (checkbox). The
+  strength of the moonlight does not follow the phase.
+- The path on the water is the same formula as the sun's glitter; the moon's size makes it wider (`SunCosAngle`).
+- A fan of lines in the glitter near the horizon: waves running across the view stay sharp there while all others blur. They
+  now blur too (`Waves`, `pixel.y`). It was not waves smaller than a pixel (tried).
+
+## Night sky, wind, rain, fog, rivers, fronts (2026-12-16)
+
+- `NightDome` (VolumetricEffect.cs) replaces the game's night sky where `SkyMix` allows; special skies keep the game's.
+- `Wind.cs`: never multiply a changing wind by time (clouds, gusts and flutter would jump): add up the way travelled. The set of
+  waves is fixed for a 12 m/s wind and only heights follow the wind, else all waves slide while it rises.
+- **How the game sways leaves and flags** (a vertex shader of bg.shpk that reads `g_WavingParam`, read offline): for each corner
+  `world += m_WindVector * sin(colour.g * 2 pi + m_WavingAnimTime) * colour.r * strength.x * m_WavingParam.x
+  + m_UpVector * noise * 0.05 * colour.b * strength.x * m_WavingParam.y`. colour = the model's SECOND vertex colour (COLOR1);
+  strength.x, time and noise = row 3 (x, y, z) of the object's 6 rows in `g_InstancingData`. `g_WavingParam` is 48 bytes:
+  wind (0), up (16), m_WavingParam (32). So the game has a wind: not yet read while running, nor whether it can be set.
+- The game's shaders also have a `g_WetnessParameter` (not looked into). In rain set by Weatherman the pier stayed dry: ours wet it (`AirInfo.w`, Core.hlsl), by one ray up.
+- **Rivers:** on models with river.shpk the uv's v axis runs downstream (v against the slope: 0.74 to 0.98 on 5 models from La
+  Noscea and Norvrandt). water.shpk has no uv. `FindFlow` writes metres per second into the second uv of water.
+  Flat stretches (slope 0) were not in that check; at Raincatcher Gully v runs along the river bed there too (~120 degrees).
+  The owner saw a slow stretch flow "slightly to the side": not the direction but our waves running with the wind by
+  themselves (a 1 m wave runs 1.2 m/s, the current there ~0.2). On flowing water they now barely run on their own
+  (`WaveOwn`), and the light lines on the bed ride the current too (`WaterCarry`). Calm rivers a little faster (~0.4 m/s). Owner confirmed in game.
+- **Weather forecast:** roll = the known clock formula, then the zone's WeatherRate table. Log line "Weather by the clock".
+  Agreed with the game once (Clouds). Periods are 1400 s from 1970.
+- Fog: the game's "Fog" had no entry, so the sun shone on the pier through it. Now `Look.Fog`, per metre.
+
 ## Where glow lives (2026-12-15, Phase 2 part 2)
+
+- **Glow pattern:** glow = `g_EmissiveColor` x colour picture squared x alpha of the first specular picture. Our copy used the
+  flat colour only, so the blue corals off Costa del Sol looked like light-blue patches on the water (`LoadGlow`, `GlowAt`).
+
 
 From `bg.shpk`: a scenery material with an emissive colour (material constant, times the per-instance
 `m_EmissiveColor` / `m_EmissivePower` of `g_InstancingData`) writes **its glow colour into `gBuffers[4]` instead of
@@ -499,3 +584,13 @@ characters, along `SunState.ToLight` (from EnvManager + 0x4F0), put the test on 
 the game's shadow (Limsa, ~11:00), so either that vector's sideways part has the other sign or the game casts character
 shadows differently; not resolved. What works: within 2 m of another character's feet the path tracer multiplies its
 sun by the game's mask.
+
+## Clouds (2026-12-16)
+
+- Test bench outside the game: a small D3D11 program that links CloudNoise.cs and CloudShader.cs, takes the other shader text
+  out of VolumetricEffect.cs and writes pictures for chosen sun angles and looks, with GPU times (about 2-4 ms at 960x540).
+  Much faster than judging in game. It lived in the session's scratch folder; rebuild it if needed.
+- Bending thin clouds with a crinkly noise gives marbled contour lines: bend with smooth swirls (sums of sines).
+- Flat sheets under a low sun take in little light (by the sine of its height); without that they come out tan and glowing.
+- Order `core clouds N` (1-4 = clear, fair, dramatic, overcast; 0 = the weather's) shows a sky without touching the weather.
+- Fine diagonal hatching over sky and clouds came from the film grain's ordered noise, not from the clouds: now truly random.

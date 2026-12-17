@@ -142,6 +142,7 @@ public sealed unsafe class CharacterScene : IDisposable
     public HashSet<(uint Start, uint Count)>? HairDraws => geometry?.HairDraws;
     /// <summary>Set by the renderer each frame: grow real hair strands (StrandHair).</summary>
     public bool StrandsWanted { get; set; }
+    public (Vector2 Speed, float Travelled) Wind { set => strands.Wind = value; }
     /// <summary>From the camera to the hair, metres (how many strands are worth drawing).</summary>
     public float CameraDistance { get; set; }
     /// <summary>This frame's TLAS has the strands (<see cref="StrandInstance"/>).</summary>

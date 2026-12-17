@@ -8,11 +8,11 @@ struct MaterialGpu
 {
     uint TexOffset; uint Width; uint Height; float AlphaThreshold;
     float3 Diffuse; uint Flags;      // g_DiffuseColor tint; Flags bit 0 = water surface
-    float3 Emissive; float Pad1;     // g_EmissiveColor glow
+    float3 Emissive; float Fetch;    // g_EmissiveColor glow; water: metres the wind blows over it
     uint Surface; uint SurfaceSize;  // r, g = bumps, b = roughness, a = tint of the shine. Sizes: width | height << 16, 0 = none
     uint Colour2; uint Colour2Size;  // second layer, painted over the first by the vertices' alpha
     uint Surface2; uint Surface2Size; float2 Bumpiness;
-    float3 Diffuse2; float Pad2;
+    float3 Diffuse2; uint Glow;      // Glow: place + 1 of the glow picture (size of the colour picture); 0 = none
     float4 ColourScale; float4 SurfaceScale;   // how often the pictures repeat: first layer xy, second zw
 };
 
@@ -188,6 +188,15 @@ float4 Picture(uint at, uint size, float2 uv)
     int2 s = int2(size & 0xFFFF, size >> 16), p = ((int2)floor(uv * s) % s + s) % s;
     uint c = TexturePool.Load((at + p.y * s.x + p.x) * 4);
     return float4((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF, c >> 24) / 255.0;
+}
+
+// What a spot of scenery shines with by itself.
+float3 GlowAt(int material, float2 uv)
+{
+    MaterialGpu m = Materials[material];
+    if (m.Glow == 0 || m.Width == 0) return m.Emissive;
+    float3 g = Picture(m.Glow - 1, m.Width | m.Height << 16, uv * m.ColourScale.xy).rgb;
+    return m.Emissive * g * g;
 }
 
 struct Surface { float3 Colour; float3 Normal; float Rough; float Tint; };

@@ -169,14 +169,42 @@ from placed key and rim lights, which no amount of natural light reproduces.
   into). Small textures (128 px), no strands.
 - **Scenery surfaces: done.** Both layers, real tint, roughness and bumps for what rays meet; bumps and highlights only on
   what a reflection shows (bounced light doesn't need them). Not yet seen: people and bumps in a real mirror-like surface.
-- **Grass: done, seen in Middle La Noscea** (`GrassCapture`). At most 700,000 cards per zone, thinned evenly; stands still until
-  the wind. Costs about 2 ms of light there (67 -> 58 FPS). Not compared blade by blade with the drawn grass. Switch in the
-  debug window.
+- **Grass: off; the game's grass is lit as before** (owner, 2026-12-16). Our copy (`GrassCapture`, switch "Grass in our
+  copy" in the debug window) put dark streaks on the field. View 10 ("Our copy alone") showed why: low, wide, blobby sheets
+  where the game has tall thin tufts. Causes: the plant sizes are guessed from the files (about 1.5 times too wide), the
+  pictures are loaded at a quarter of their size (blades melt into blobs), only a third of the plants are kept, and they
+  stand still. Cost about 2 ms (67 -> 58 FPS). The owner may replace the game's grass with our own instead: see 11.
 - Scenery that moves (banners, doors, ships, leaves in the wind) still stands still in the copy.
 
 **6. Our own water, lit fog, rain.** Replace the game's water completely (owner's wish, 2026-12-15): moving waves,
 traced reflections, the bottom seen bent through the surface, colour deepening with depth, light patterns on the sea
 floor. "Stunning" is the bar (owner, 2026-12-16). Until then the game's water stays on top of our picture, which works.
+
+*Steps (2026-12-16), each ends with the owner's look:*
+- **W1 Find the water: done.** The game's visible water draws are recognised and can be skipped (order "core nowater 1");
+  the riverbed shows under it, lit by us. Our copy has water surfaces from objects (rivers, ponds); the sea (the
+  terrain's water plates) is not in it yet.
+- **W2 First water: built, the owner judges** (switch "Our own water (test)", order "core water 0|1"). By a waterfall in
+  Middle La Noscea: ours on 550,000 pixels, light 4.5 -> 5.8 ms. Clear turquoise where the game's is grey-blue and
+  milky: ours lets the bottom show through much further. Colours are ours (no number from the game's light), not yet
+  the water material's. That zone's sea is made of objects; water plates were not met yet (log line "Sea:").
+  Done as planned: In Core: find the water surface along each view ray, reflect
+  (traced: sky, sun, land, people), let the bottom show through, darkened and coloured by the depth of water in between,
+  mixed by angle (Fresnel). The denoiser sees the water surface, not the bottom. The game's water off while ours is on.
+- **W3 Waves: built, the owner likes it.** 44 waves from wind and open width, with gusts (ruffled and smooth patches) and
+  sharp crests; no repeats. The wind is fixed (6.4 m/s) until 8. Seen at a lake; the open sea not yet. Owner on W2: "better,
+  but still quite artificial", wants it "as good and realistic as possible".
+- **W4 Light under water: first version built with W3.** The view bends into the water (traced), sunlight dims on the way
+  down and is gathered into moving lines on the bottom. Not seen clearly yet: needs clear shallow water in the sun.
+  Light 13 ms with water over more than half the screen at the lake (42 FPS).
+- **W5 Shores: second version seen working at Costa del Sol** (first one: "Shores dont work"). One wave after the other
+  (every 7.5 s at sea, 3 s on ponds) breaks in shallow water, runs up in ragged tongues (up to 10 cm of height), slides back
+  and leaves foam lace and wet ground. Foam around posts, rocks and people by five short rays under the surface. 57 FPS.
+  Not seen yet: foam at posts and cliffs, lake shores. Left: rivers flowing downhill; waterfalls stay (owner: "fine").
+  Owner on W3 in the harbour: "AMAZING. Look at those reflections"; the bright green on stone under water "looks great":
+  keep those colours.
+- **Rivers: built**, seen only with a test order. **Rain rings, wet ground, fog: built.**
+- **W6 Later:** looking from under water (diving zones).
 
 **7. Real hair strands.** Came early and works for the player: see "Strand hair" below. Left: hats and other characters'
 hair edges unseen in game, H7 (other players).
@@ -189,13 +217,30 @@ and clouds each have their own. Hair must feel it according to its strength. Fol
 moves them itself on the graphics card, and our 3D copy of them stands still. Find out how the game moves them first.
 The wind itself is small and comes before 6, because waves need it; foliage and flags come with or after 5.
 
-**9. Better clouds.** Real cloud shapes instead of one kind of noise: towering, flat and broken ones; several layers at
-their own heights moving at their own speeds; thin cirrus high up. Same clouds in the sky, in reflections and in shadows.
+*State, 2026-12-16:* hair, waves and clouds share one wind (`Render/Scene/Wind.cs`). Foliage, banners, flags: not started.
+
+**9. Better clouds: first version built, the owner judges** (2026-12-16; asked for "realistic, layered clouds" with three
+photos of a real sky: torn veils, soft sheets with gaps, dark bellies with blazing edges against the sun).
+- `Render/Effects/CloudShader.cs`: three layers with their own heights, winds and shapes: low (800 m, sheets to heaps,
+  marched in 3D), middle (2.6 km, thin and torn), high (7.5 km, ice threads, flat). Same code for picture, sky map (so
+  reflections and the light on the ground) and cloud shadows. Looks per weather in `WeatherClouds`.
+- Seen in game at noon (clear, fair, dramatic, overcast; 72 FPS, clear sky 74). Low sun, sunset and night only on the test bench.
+- God rays rebuilt on the owner's wish ("maybe a bit better god rays?"): shadows from the cloud shadow map, and the
+  difference between lit and shaded lines of sight brought out on purpose, else the beams average out to an even glow.
+- Left: rain and storm seen in game, clouds keep their height when the camera flies up, one wind with 8.
 
 **10. Weather you can see coming (much later).** FFXIV's weather follows from the time alone, so the next one is known
 ahead. A rain or storm front stands on the horizon and moves in with the wind, arriving when the game changes the weather;
 dark base, curtains of rain below it, then wind, rain and wet ground; afterwards it clears from one side. Needs 8, 9 and the
 rain of 6, and clouds that differ from place to place. Not possible where Weatherman or a story scene sets the weather.
+
+*State, 2026-12-16:* first version built (`WeatherClouds.Front`): the next weather's clouds move in over the last 5 minutes, with rain
+curtains. A real change not yet seen.
+
+**11. Our own grass (owner's idea, 2026-12-16; nothing decided).** Replace the game's grass completely, like the water in 6:
+grass we grow, light and move with the wind of 8, so what is drawn and what casts shadows are the same blades. The other
+way, copying the grass the game draws each frame (as for characters), would match today's look exactly but stays the
+game's grass. Decide before touching grass again.
 
 ## How close can it get?
 

@@ -33,6 +33,8 @@ public sealed unsafe class CoreRenderer : IDisposable
     /// <summary>Numbers from the graphics card: the brightest solid pixel and the middle of the screen.</summary>
     public string Numbers { get; private set; } = "";
     public float Brightest { get; private set; }
+    /// <summary>0..1: how much of the sun our clouds let through at the camera, followed softly.</summary>
+    public float SunThroughClouds { get; private set; } = 1;
     /// <summary>Our picture was shown in the last frame (outdoors, everything ready): the camera then is ours too.</summary>
     public bool LightsThePicture { get; private set; }
     private bool shownThisFrame;
@@ -59,6 +61,7 @@ public sealed unsafe class CoreRenderer : IDisposable
     private uint frame;
     private bool broken, ranThisFrame, ranLastFrame;
     private Matrix4x4 lastViewProjection;
+    private readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
 
     private static readonly int SceneOffset = RenderInfo.OffsetOf("Unk68");
     private static readonly int VelocityOffset = RenderInfo.OffsetOf("Velocity");
@@ -79,6 +82,9 @@ public sealed unsafe class CoreRenderer : IDisposable
         public float Near, MaxDistance, EmissiveStrength; public uint View;
         public Vector4 CloudMap;
         public Vector4 HairRect, LastX, LastY, LastW, Head, HeadUp, LampGrid, HairBall;
+        public Vector4 Fill;           // places without a sky: their soft light
+        public Vector4 WaterInfo;      // x = seconds; y, z = the wind (m/s, towards x and z), w = seconds since the last frame
+        public Vector4 AirInfo;        // x, y = how far the wind has blown so far (metres), z = rain (0..1), w = how wet everything outside is (0..1)
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -177,8 +183,8 @@ float4 PSMain(VsOut i) : SV_Target
 
     private void Run(RenderTargetManager* rtm)
     {
-        var outdoors = SunState.Valid && SunState.Outdoors;
-        var indoors = !outdoors && SunState.Indoors;
+        var outdoors = SunState.Valid && SunState.Outdoors && !Settings.TestNoSky;
+        var indoors = !outdoors && (SunState.Indoors || Settings.TestNoSky);
         if (!outdoors && !indoors) { Status = "Just arrived: finding out if this is a room or outdoors."; return; }
         if (outdoors && (sky.SkyEnvironment == null || sky.SunLight == null)) { Status = "Waiting for the first sky (needs Atmosphere on)."; return; }
         if (!rt.EnsureBridge()) { Status = "DX12 unavailable: " + rt.Status; return; }
@@ -233,9 +239,9 @@ float4 PSMain(VsOut i) : SV_Target
             InvView0 = new Vector4(inv.M11, inv.M12, inv.M13, 0), InvView1 = new Vector4(inv.M21, inv.M22, inv.M23, 0),
             InvView2 = new Vector4(inv.M31, inv.M32, inv.M33, 0), InvView3 = new Vector4(inv.M41, inv.M42, inv.M43, 1),
             ViewX = new Vector4(v.M11, v.M21, v.M31, v.M41), ViewY = new Vector4(v.M12, v.M22, v.M32, v.M42), ViewZ = new Vector4(v.M13, v.M23, v.M33, v.M43),
-            SunDir = outdoors ? SunState.ToVisibleBody : Vector3.UnitY, SunCosAngle = MathF.Cos(0.5f * MathF.PI / 180),
-            Frame = frame, Bounces = (uint)Math.Clamp(s.Bounces, 1, 8), Paths = (uint)Math.Clamp(PhotoMode.Active ? s.Paths * 4 : s.Paths, 1, 16), Flags = (s.LightsOff ? 1u : 0) | (indoors ? 4u : 0),
-            Near = cam->NearPlane, MaxDistance = 2000, EmissiveStrength = 1, View = (uint)Math.Clamp(s.View, 0, 9),
+            SunDir = outdoors ? SunState.ToVisibleBody : Vector3.UnitY, SunCosAngle = MathF.Cos((SunState.Daylight > 0 ? 0.5f : Math.Clamp(sky.Settings.MoonSize * 0.5f, 0.3f, 2)) * MathF.PI / 180),
+            Frame = frame, Bounces = (uint)Math.Clamp(s.Bounces, 1, 8), Paths = (uint)Math.Clamp(PhotoMode.Active ? s.Paths * 4 : s.Paths, 1, 16), Flags = (s.LightsOff ? 1u : 0) | (indoors ? 4u : 0) | (s.OwnWater ? 8u : 0) | (TestFlow ? 16u : 0), WaterInfo = WaterNow(), AirInfo = new Vector4(sky.Wind.Now.Travelled, outdoors ? rainNow : 0, outdoors ? wetness : 0), Fill = indoors ? new Vector4(SunState.PlaceLight(), 0) : Vector4.Zero,
+            Near = cam->NearPlane, MaxDistance = 2000, EmissiveStrength = 1, View = (uint)Math.Clamp(s.View, 0, 10),
             CloudMap = outdoors && sky.CloudShadowMap != null ? sky.CloudMapParams with { W = sky.CloudMapParams.W > 0 ? 1 : 0 } : Vector4.Zero,
         };
         if (!streamline.SetOptions(w, h, 6, v, inv)) { Fail(streamline.Error); return; }
@@ -250,6 +256,7 @@ float4 PSMain(VsOut i) : SV_Target
         var list = bridge.Begin();
         var slot = bridge.CurrentSlot;
         rt.Characters.StrandsWanted = s.StrandHair;
+        rt.Characters.Wind = outdoors ? (sky.Wind.Now.Speed, sky.Wind.Now.Travelled.Length()) : default;
         var eye = new Vector3(inv.M41, inv.M42, inv.M43);
         rt.Characters.CameraDistance = PhotoMode.Active || rt.Characters.HairPositions.Length == 0 ? 0 : Vector3.Distance(eye, rt.Characters.HairPositions[0]);
         GpuTimes.Init(bridge, bridge.TicksPerSecond);
@@ -331,18 +338,35 @@ float4 PSMain(VsOut i) : SV_Target
         // 3. DX11: our picture in place of the game's.
         var none = Vector4.Zero;
         Span<nint> composeIn = stackalloc nint[] { (nint)(s.View == 0 ? result : colour).View11.Srv, FullscreenPass.Srv(rtm->DepthStencil) };
-        if (!composePass.Draw(scene, composeIn, &none)) { Fail("result: " + composePass.Error); return; }
-        if (ownHair)
+        if (ownHair || s.OwnWater)                          // first: open sea in front of the sky counts as solid then
         {
             var sign = new Vector4(1, 0, 0, 0);
             Span<nint> depthIn = stackalloc nint[] { (nint)hairDepthTex!.View11.Srv };
             if (!hairDepthPass.DrawDepth(rtm->DepthStencil, depthIn, &sign)) { Fail("hair depth: " + hairDepthPass.Error); return; }
         }
+        if (!composePass.Draw(scene, composeIn, &none)) { Fail("result: " + composePass.Error); return; }
         shownThisFrame = true;
         Status = $"Running{(indoors ? " indoors" : "")}: {p.Paths} light paths per pixel.";
     }
 
     /// <summary>A ball around all our hair (centre, radius): rays that miss it needn't look for strands.</summary>
+    private Vector4 WaterNow()
+    {
+        var now = clock.Elapsed.TotalSeconds;
+        var since = (float)Math.Clamp(now - lastWater, 0, 0.1);
+        lastWater = now;
+        // Wet in about half a minute of rain, dry again after some minutes.
+        rainNow = WeatherClouds.ReadRain();
+        wetness = rainNow > 0.02f ? Math.Min(wetness + since / 35 * (0.4f + rainNow), Math.Min(0.6f + rainNow * 0.6f, 1)) : Math.Max(wetness - since / 240, 0);
+        var wind = sky.Wind.Now.Speed;
+        return new Vector4((float)(now % 3600), wind.X, wind.Y, since);
+    }
+
+    private double lastWater;
+    /// <summary>For tests ("core flow 1"): all water flows like a river.</summary>
+    public volatile bool TestFlow;
+    private float rainNow, wetness;
+
     private Vector4 HairBall()
     {
         Vector3 min = new(1e9f), max = new(-1e9f);
@@ -416,12 +440,13 @@ float4 PSMain(VsOut i) : SV_Target
     {
         var f = probeMapped;
         Brightest = f[0];
+        if (f[37] >= 0 && f[37] <= 1) SunThroughClouds += (f[37] - SunThroughClouds) * 0.15f;
         var u = (uint*)f;
         if (rt.Characters.Speed > 0.02f && u[20] > 0) { walkFrames++; walkGap += u[21] / 100.0 / u[20]; walkBad = Math.Max(walkBad, 100.0 * u[22] / u[20]); }
         Numbers = FormattableString.Invariant($"Brightest solid pixel {f[0]:G4}. Middle of the screen: picture {f[4]:G3} {f[5]:G3} {f[6]:G3}, distance {f[7]:G3}; ") +
                   FormattableString.Invariant($"light {f[8]:G3} {f[9]:G3} {f[10]:G3}, roughness {f[11]:F2}, material {f[15]:F0}; sun {f[12]:G3} {f[13]:G3} {f[14]:G3}; sky overhead {f[16]:G3} {f[17]:G3} {f[18]:G3}.") + CopyFit((uint*)f) +
                   (walkFrames == 0 ? "" : FormattableString.Invariant($" Moving ({walkFrames} frames): {walkGap / walkFrames:F1} mm, at worst {walkBad:F0}% too far apart.")) +
-                  FormattableString.Invariant($" Moment found in {RenderInfo.MomentsFound} frames, missed in {RenderInfo.MomentsMissed}. Lamps: {rt.Lamps.Used} of {rt.Lamps.Found}. {rt.Crowd.Status} ") + GpuTimes.Text;
+                  FormattableString.Invariant($" Moment found in {RenderInfo.MomentsFound} frames, missed in {RenderInfo.MomentsMissed}. Lamps: {rt.Lamps.Used} of {rt.Lamps.Found}. Game water: {gameHair.Water.Drawn} draws, {gameHair.Water.Hidden} hidden; ours on {u[36]:N0} pixels. Sun through the clouds {SunThroughClouds:F2}. {rt.Crowd.Status} ") + GpuTimes.Text;
     }
 
     private int walkFrames;

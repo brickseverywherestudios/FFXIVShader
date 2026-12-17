@@ -7,11 +7,11 @@ static const uint MaxBody = 8;
 cbuffer Params : register(b0)
 {
     uint GuideCount; uint StrandCount; uint Restart; uint Steps;
-    float H; float Time; uint BodyCount; uint Pad0;
+    float H; float Time; uint BodyCount; float WindX;
     float4 Head;                            // middle of the skull now; body size
-    float3 HeadWas; float Pad1;             // ... in the last frame
+    float3 HeadWas; float WindZ;             // ... in the last frame
     float4 Turned;                          // how far the hair's world turns along with the head (quaternion)
-    float3 Moved; float Pad2;               // ... and moves along
+    float3 Moved; float Blown;              // ... and moves along; how far the wind (WindX, WindZ) has blown so far
     float4 BodyA[MaxBody];                  // capsules the hair stays out of: one end, radius
     float4 BodyB[MaxBody];                  // the other end
 };

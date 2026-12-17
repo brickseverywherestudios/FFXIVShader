@@ -9,7 +9,8 @@ namespace FFXIVShader.Render;
 
 /// <summary>
 /// The noise volumes the volumetric clouds are carved from (the approach of Schneider's "Nubis" clouds,
-/// Horizon Zero Dawn), all tiling in every direction, RGBA8:
+/// Horizon Zero Dawn), all tiling in every direction, 16 bits per
+/// channel (with 8, thin cloud enlarged over kilometres shows every step as a contour line):
 ///   Shape (128^3): R = Perlin-Worley (billowy gradient noise pushed into cellular blobs) = base shapes;
 ///                  G, B, A = Worley (cellular) fBm at increasing frequencies = shape breakup.
 ///   Detail (32^3): R, G, B = Worley fBm at increasing frequencies = crisp "cauliflower" edge erosion.
@@ -18,7 +19,7 @@ namespace FFXIVShader.Render;
 public sealed unsafe class CloudNoise : IDisposable
 {
     public const int ShapeSize = 128, DetailSize = 32;
-    private byte[]? shapeData, detailData;
+    private ushort[]? shapeData, detailData;
     private readonly Task generator;
     private ID3D11Texture3D* shapeTex, detailTex;
     private ID3D11ShaderResourceView* shapeSrv, detailSrv;
@@ -45,17 +46,17 @@ public sealed unsafe class CloudNoise : IDisposable
         return true;
     }
 
-    private static bool Upload(ID3D11Device* device, int size, byte[] data, out ID3D11Texture3D* tex, out ID3D11ShaderResourceView* srv)
+    private static bool Upload(ID3D11Device* device, int size, ushort[] data, out ID3D11Texture3D* tex, out ID3D11ShaderResourceView* srv)
     {
         tex = null; srv = null;
         var desc = new D3D11_TEXTURE3D_DESC
         {
             Width = (uint)size, Height = (uint)size, Depth = (uint)size, MipLevels = 1,
-            Format = DXGI_FORMAT_R8G8B8A8_UNORM, Usage = D3D11_USAGE_IMMUTABLE, BindFlags = (uint)D3D11_BIND_SHADER_RESOURCE,
+            Format = DXGI_FORMAT_R16G16B16A16_UNORM, Usage = D3D11_USAGE_IMMUTABLE, BindFlags = (uint)D3D11_BIND_SHADER_RESOURCE,
         };
-        fixed (byte* p = data)
+        fixed (ushort* p = data)
         {
-            var init = new D3D11_SUBRESOURCE_DATA { pSysMem = p, SysMemPitch = (uint)size * 4, SysMemSlicePitch = (uint)(size * size * 4) };
+            var init = new D3D11_SUBRESOURCE_DATA { pSysMem = p, SysMemPitch = (uint)size * 8, SysMemSlicePitch = (uint)(size * size * 8) };
             ID3D11Texture3D* t;
             if (device->CreateTexture3D(&desc, &init, &t).FAILED) return false;
             tex = t;
@@ -149,7 +150,7 @@ public sealed unsafe class CloudNoise : IDisposable
     /// Evaluate a volume, then stretch each channel so its 1st..99th percentile spans 0..1. The raw noise
     /// sits in a narrow band (Perlin-Worley mostly 0.6..0.9), which made coverage unable to carve gaps.
     /// </summary>
-    private static byte[] Generate(int size, Func<float, float, float, (float, float, float, float)> fn)
+    private static ushort[] Generate(int size, Func<float, float, float, (float, float, float, float)> fn)
     {
         var n = size * size * size;
         var values = new float[n * 4];
@@ -163,7 +164,7 @@ public sealed unsafe class CloudNoise : IDisposable
                 values[o] = r; values[o + 1] = g; values[o + 2] = b; values[o + 3] = a;
             }
         });
-        var bytes = new byte[n * 4];
+        var result = new ushort[n * 4];
         var sampleStep = Math.Max(1, n / 65536);
         for (var c = 0; c < 4; c++)
         {
@@ -173,9 +174,9 @@ public sealed unsafe class CloudNoise : IDisposable
             float lo = sample[(int)(sample.Length * 0.01)], hi = sample[(int)(sample.Length * 0.99)];
             var scale = hi - lo > 1e-4f ? 1 / (hi - lo) : 0;
             for (var i = 0; i < n; i++)
-                bytes[i * 4 + c] = (byte)(Math.Clamp((values[i * 4 + c] - lo) * scale, 0, 1) * 255 + 0.5f);
+                result[i * 4 + c] = (ushort)(Math.Clamp((values[i * 4 + c] - lo) * scale, 0, 1) * 65535 + 0.5f);
         }
-        return bytes;
+        return result;
     }
 
     public void Dispose()

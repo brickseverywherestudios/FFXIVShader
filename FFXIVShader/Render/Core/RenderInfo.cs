@@ -189,6 +189,18 @@ public static unsafe class RenderInfo
     public static int MomentsFound, MomentsMissed;
 
     /// <summary>Game thread, at the start of each framework update: keep the camera the last update produced.</summary>
+    public static bool TryCameraPosition(out System.Numerics.Vector3 at)
+    {
+        at = default;
+        var live = LiveCamera();
+        if (live == null) return false;
+        var view = *(System.Numerics.Matrix4x4*)&live->ViewMatrix;
+        view.M14 = view.M24 = view.M34 = 0; view.M44 = 1;              // the last column reads as 0
+        if (!System.Numerics.Matrix4x4.Invert(view, out var inverse)) return false;
+        at = inverse.Translation;
+        return float.IsFinite(at.X + at.Y + at.Z);
+    }
+
     public static void SnapshotCamera()
     {
         var live = LiveCamera();

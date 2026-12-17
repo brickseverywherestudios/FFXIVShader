@@ -21,6 +21,7 @@ public sealed class Plugin : IDalamudPlugin
     [PluginService] internal static IDataManager DataManager { get; private set; } = null!;
     [PluginService] internal static ISigScanner SigScanner { get; private set; } = null!;
     [PluginService] internal static IClientState ClientState { get; private set; } = null!;
+    [PluginService] internal static ICondition Condition { get; private set; } = null!;
     [PluginService] internal static IChatGui ChatGui { get; private set; } = null!;
 
     private const string CommandName = "/fxshader";
@@ -36,6 +37,7 @@ public sealed class Plugin : IDalamudPlugin
     public MaterialView Materials { get; }
     public RendererTests Tests { get; }
     public HairDraws Hair { get; }
+    public LensFlare Flare { get; }
     /// <summary>Our renderer: all light on everything solid (docs/renderer-plan.md).</summary>
     public CoreRenderer Core { get; }
     public CharacterDump CharacterDump { get; }
@@ -62,11 +64,19 @@ public sealed class Plugin : IDalamudPlugin
         WorldCheck = new WorldCheckView(Scene);
         Materials = new MaterialView();
         Hair = new HairDraws();
+        Flare = new LensFlare();
         Core = new CoreRenderer(Configuration.Core, Scene, Volumetric, Hair, Path.Combine(PluginInterface.GetPluginConfigDirectory(), "nvidia"),
                                 Path.Combine(PluginInterface.GetPluginConfigDirectory(), "captures"));
-        Tests = new RendererTests(Path.Combine(PluginInterface.GetPluginConfigDirectory(), "captures"), Core) { Master = on => Configuration.MasterEnabled = on };
+        Tests = new RendererTests(Path.Combine(PluginInterface.GetPluginConfigDirectory(), "captures"), Core) 
+        {
+            Master = on => Configuration.MasterEnabled = on,
+            Front = n => Volumetric.Weather.TestFront = n,
+            Wind = n => Volumetric.Wind.Test = n,
+            Clouds = n => Volumetric.TestLook = n >= 1 && n <= WeatherClouds.ManualLooks.Length ? WeatherClouds.ManualLooks[n - 1].Look : null,
+        };
         Hair.Lamps = new LampDump(Path.Combine(PluginInterface.GetPluginConfigDirectory(), "captures"));
         Tests.DumpLamps = Hair.Lamps.Ask;
+        Tests.DumpShaders = () => Hair.ShaderDumpFile = System.IO.Path.Combine(PluginInterface.GetPluginConfigDirectory(), "captures", "shaders.txt");
         PhotoMode.Enabled = Configuration.PhotoMode;
         RenderInfo.UseCameraSnapshot = Configuration.CameraSnapshot;
         unsafe
@@ -78,6 +88,7 @@ public sealed class Plugin : IDalamudPlugin
                 if (!Configuration.MasterEnabled) return;   // master switch off: the game's own picture
                 CharacterDump.OnSetTarget(cmd);
                 Hair.OnSetTarget((nint)(cmd->RenderTargetCount > 0 ? cmd->RenderTargets[0].Value : null));
+                Flare.OnSetTarget((nint)(cmd->RenderTargetCount > 0 ? cmd->RenderTargets[0].Value : null));
                 Core.OnSetTarget(cmd);                      // our renderer: replaces the solid picture before the water
                 Volumetric.OnSetTarget(cmd);                // sky, clouds, haze over it
                 Core.HairOverSky(cmd);                      // our hair in front of that sky
@@ -100,7 +111,10 @@ public sealed class Plugin : IDalamudPlugin
             Tests.OnPresent();
             Core.OnPresent();
             Hair.Draws = Scene.Characters.HairDraws;
+            Hair.HideWater = Configuration.MasterEnabled && Core.LightsThePicture && (Core.Settings.HideGameWater || Core.Settings.OwnWater);
             Hair.Hide = Configuration.MasterEnabled && Core.LightsThePicture && Core.Settings.StrandHair && Scene.Characters.StrandsReady;
+            Flare.Share = Configuration.MasterEnabled && Core.LightsThePicture ? Core.SunThroughClouds : 1;
+            Flare.Glow = !(Configuration.MasterEnabled && Core.LightsThePicture) ? 1 : !SunState.Outdoors ? 0.3f : 0.15f + 0.85f * SunState.Daylight;
             Scene.OnPresent();
             SunState.Update(Volumetric.Sun.CascadesLastFrame);   // after Volumetric counted this frame's cascades
             Viewer.Render();
@@ -146,6 +160,7 @@ public sealed class Plugin : IDalamudPlugin
         Recorder.BeforeSetTarget = null;
         Recorder.Dispose();
         Hair.Dispose();
+        Flare.Dispose();
         Viewer.Dispose();
         ToneMap.Dispose();
         // Everything that uses the shared DX12 bridge goes before Scene, which owns it.
@@ -166,11 +181,13 @@ public sealed class Plugin : IDalamudPlugin
         SunState.Territory = ClientState.TerritoryType;
         ToneMapEffect.OurPicture = Configuration.MasterEnabled && Core.LightsThePicture;
         Volumetric.Weather.OnFrameworkUpdate(ClientState.TerritoryType, (float)framework.UpdateDelta.TotalSeconds);
+        Volumetric.Wind.Update(Volumetric.Weather.Name, Configuration.Volumetric.WindSpeed, Configuration.Volumetric.WindDirection,
+                               (float)framework.UpdateDelta.TotalSeconds, Volumetric.Weather.ZoneChanged);
         UpdatePlayerFocus();
         CharacterDump.OnFrameworkUpdate();
         SkyDump.OnFrameworkUpdate();
         Scene.OnFrameworkUpdate(ClientState.TerritoryType, Configuration.MasterEnabled);
-        Scene.Capture.Grass = Configuration.Core.Grass;
+        Scene.Capture.Grass = Configuration.Core.GrassCopy;
         Scene.Capture.OnFrameworkUpdate();
         Tests.OnFrameworkUpdate();
     }

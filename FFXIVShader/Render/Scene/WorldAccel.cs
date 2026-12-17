@@ -54,10 +54,10 @@ public sealed unsafe class WorldAccel : IDisposable
     {
         public uint TexOffset, Width, Height; public float AlphaThreshold;
         public Vector3 Diffuse; public uint Flags; // bit 0: water surface
-        public Vector3 Emissive; public float Pad1;
+        public Vector3 Emissive; public float Fetch;
         public uint Surface, SurfaceSize, Colour2, Colour2Size;        // sizes: width | height << 16, 0 = none
         public uint Surface2, Surface2Size; public Vector2 Bumpiness;
-        public Vector3 Diffuse2; public float Pad2;
+        public Vector3 Diffuse2; public uint Glow;
         public Vector4 ColourScale, SurfaceScale;
     }
 
@@ -117,10 +117,11 @@ public sealed unsafe class WorldAccel : IDisposable
                 AlphaThreshold = m.AlphaThreshold,
                 Diffuse = m.DiffuseColor,
                 Flags = m.IsWater ? 1u : 0u,
-                Emissive = m.EmissiveColor,
+                Emissive = m.EmissiveColor, Fetch = m.Fetch,
                 Surface = m.Surface >= 0 ? texOffsets[m.Surface] : 0, SurfaceSize = Size(m.Surface),
                 Colour2 = m.Texture2 >= 0 ? texOffsets[m.Texture2] : 0, Colour2Size = Size(m.Texture2),
                 Surface2 = m.Surface2 >= 0 ? texOffsets[m.Surface2] : 0, Surface2Size = Size(m.Surface2),
+                Glow = m.Glow >= 0 ? texOffsets[m.Glow] + 1 : 0,
                 Bumpiness = m.Bumpiness, Diffuse2 = m.DiffuseColor2, ColourScale = m.ColourScale, SurfaceScale = m.SurfaceScale,
             };
         }

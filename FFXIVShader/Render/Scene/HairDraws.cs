@@ -54,6 +54,21 @@ public sealed unsafe class HairDraws : IDisposable
     private nint layerLight;
     private readonly Hook<SetPixelShaderDelegate>? shaderHook;
     private readonly SetPixelShaderDelegate? shaderOriginal;
+    /// <summary>The visible water (water.shpk, river.shpk) is drawn by shaders that read "g_WaterParameter" (19 rows) and
+    /// "g_AmbientParam" (10 rows). Earlier water passes (wave maps, depth) read the first only and stay. Entries carry the game's
+    /// own block numbers, not name hashes, so sizes decide (docs/findings.md, "Water").</summary>
+    private const int WaterRows = 19, AmbientRows = 10;
+    private readonly Dictionary<nint, bool> isWater = new();
+    private bool waterDraw;
+    private int waterDraws, waterHidden;
+    /// <summary>Render thread: skip the game's water (ours replaces it).</summary>
+    public bool HideWater { get; set; }
+    /// <summary>The game's water draws in the last frame, and how many of them were skipped.</summary>
+    public (int Drawn, int Hidden) Water { get; private set; }
+    /// <summary>Diagnostics: write every pixel shader of the next frame, its blocks and its draws to this file.</summary>
+    public volatile string? ShaderDumpFile;
+    private System.Text.StringBuilder? shaderDump;
+    private int dumpDraws;
     private nint playerColours;                        // the player's skin and hair colours, in the game's memory
     private bool playersDraw;                          // the next draw uses them: it is part of the player
 
@@ -99,6 +114,21 @@ public sealed unsafe class HairDraws : IDisposable
             // 59 rows = the camera block, which starts with the view matrix.
             for (var i = 0; i < pairs * 2 && blocks[i] != 0; i += 2)
                 if ((int)blocks[i + 1] == 59) { RenderInfo.MatchDrawnCamera(blocks[i]); needCamera = false; break; }
+        }
+        if (shaderDump != null)
+        {
+            shaderDump.Append($" draws {dumpDraws}\n{(nint)shader:X}");
+            dumpDraws = 0;
+            if (shader != null)
+                foreach (var b in shader->ConstantBuffersSpan) shaderDump.Append($" {b.Id:X8}/{b.Slot}/{b.Size}");
+        }
+        if (shader == null) waterDraw = false;
+        else if (!isWater.TryGetValue((nint)shader, out waterDraw))
+        {
+            bool water = false, ambient = false;
+            foreach (var b in shader->ConstantBuffersSpan) { water |= b.Size == WaterRows; ambient |= b.Size == AmbientRows; }
+            waterDraw = water && ambient;
+            isWater[(nint)shader] = waterDraw;
         }
         if (worldTarget)
         {
@@ -154,10 +184,25 @@ public sealed unsafe class HairDraws : IDisposable
         foreach (var o in WorldTargets) worldTarget |= target == (nint)RenderInfo.TextureAt(rtm, o);
     }
 
-    public void OnPresent() { RenderInfo.EndMoment(); skipped = 0; worldTarget = layerTarget = SkipLayer = false; seen.Clear(); }
+    public void OnPresent()
+    {
+        if (shaderDump != null)
+        {
+            try { System.IO.File.WriteAllText(ShaderDumpFile!, shaderDump.ToString()); } catch { }
+            shaderDump = null;
+            ShaderDumpFile = null;
+        }
+        else if (ShaderDumpFile != null) shaderDump = new System.Text.StringBuilder();
+        RenderInfo.EndMoment(); skipped = 0; Water = (waterDraws, waterHidden); waterDraws = waterHidden = 0; worldTarget = layerTarget = SkipLayer = false; seen.Clear(); }
 
     private bool Skip(ID3D11DeviceContext* ctx, uint count, uint start)
     {
+        dumpDraws++;
+        if (waterDraw)
+        {
+            waterDraws++;
+            if (HideWater && !stopping) { waterHidden++; return true; }
+        }
         if (layerTarget && !stopping)
         {
             var read = stackalloc ID3D11ShaderResourceView*[3];

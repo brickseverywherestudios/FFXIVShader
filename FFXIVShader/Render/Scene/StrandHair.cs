@@ -115,6 +115,11 @@ public sealed unsafe class StrandHair : IDisposable
     private Vector4 lastHead;
     private Quaternion lastTurn = Quaternion.Identity;
 
+    /// <summary>The wind (m/s, towards x and z) and how far it has blown so far. Zero in rooms.</summary>
+    public (Vector2 Speed, float Travelled) Wind;
+    /// <summary>How much of the wind hair feels: near the ground and around a head it is weak, and hair should not stream.</summary>
+    private const float Felt = 0.11f;
+
     /// <summary>The character as the hair sees it this frame.</summary>
     public struct Wearer
     {
@@ -127,11 +132,11 @@ public sealed unsafe class StrandHair : IDisposable
     private struct SimParams
     {
         public uint GuideCount, StrandCount, Restart, Steps;
-        public float H, Time; public uint BodyCount, Pad0;
+        public float H, Time; public uint BodyCount; public float WindX;
         public Vector4 Head;
-        public Vector3 HeadWas; public float Pad1;
+        public Vector3 HeadWas; public float WindZ;
         public Quaternion Turned;
-        public Vector3 Moved; public float Pad2;
+        public Vector3 Moved; public float Blown;
     }
 
     /// <summary>Render thread, with the GPU idle (CharacterScene.Swap): new strands for a new hairstyle.</summary>
@@ -227,7 +232,7 @@ public sealed unsafe class StrandHair : IDisposable
         *(SimParams*)at = new SimParams
         {
             GuideCount = (uint)guideCount, StrandCount = (uint)strandsShown, Restart = start ? 1u : 0, Steps = (uint)steps,
-            H = steps == 0 ? 1 / 120f : (float)Math.Min(dt, 0.08) / steps, Time = (float)(wearer.Time % 3600), BodyCount = (uint)count,
+            H = steps == 0 ? 1 / 120f : (float)Math.Min(dt, 0.08) / steps, Time = (float)(wearer.Time % 3600), BodyCount = (uint)count, WindX = Wind.Speed.X * Felt, WindZ = Wind.Speed.Y * Felt, Blown = Wind.Travelled * Felt,
             Head = new Vector4(head, Math.Max(wearer.Head.W, 0.1f)), HeadWas = headWas,
             Turned = start ? Quaternion.Identity : Quaternion.Slerp(Quaternion.Identity, turn, 1 - FeltTurn),
             Moved = (head - headWas) * (1 - FeltMove),

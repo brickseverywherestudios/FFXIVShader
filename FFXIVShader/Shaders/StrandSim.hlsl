@@ -110,7 +110,12 @@ void main(uint id : SV_DispatchThreadID)
         float3 was[Last + 1], pulled[Last + 2];
         was[0] = x[0];
         x[0] = style[0] + behind;
-        float3 air = float3(0.5, 0, 0.2) * (0.6 + 0.4 * sin(Time * 1.1 + dot(style[Last], float3(2, 1, 2))));
+        // The wind around the head, with gusts and a flutter that gets faster with the wind. Strands far apart feel it a
+        // little differently. Never quite still air.
+        float3 air = float3(WindX, 0, WindZ);
+        float blow = length(air), place = dot(style[Last], float3(2, 1, 2));
+        air *= 0.55 + 0.35 * sin(Time * 0.7 + 1.3 * sin(Time * 0.31)) + 0.25 * sin(Time * 1.1 + Blown + place);
+        air += float3(-WindZ, 0.5 * blow, WindX) * 0.3 * sin(Time * 1.7 + 1.4 * Blown + place * 1.7) + float3(0.12, 0, 0.05) * sin(Time * 1.1 + place);
         [loop] for (k = 1; k <= Last; k++)
         {
             was[k] = x[k];

@@ -48,6 +48,12 @@ public sealed unsafe class WorldCapture
         public Vector4 ColourScale { get; init; } = Vector4.One;
         public Vector4 SurfaceScale { get; init; } = Vector4.One;
         public Vector2 Bumpiness { get; init; } = Vector2.One;
+        /// <summary>Where a glowing material glows and in which colours, same size as its colour picture; -1 = evenly.</summary>
+        public int Glow { get; init; } = -1;
+        /// <summary>Water: metres the wind can blow over it.</summary>
+        public float Fetch { get; init; }
+        /// <summary>Water with the river shader: may flow.</summary>
+        public bool IsRiver { get; init; }
     }
 
     /// <summary>A diffuse texture, decoded to a small BGRA8 mip (at most 256 px).</summary>
@@ -70,6 +76,9 @@ public sealed unsafe class WorldCapture
     {
         /// <summary>World is exact; TerrainCentre is only for ground that terrain.tera does not list.</summary>
         public bool TerrainPlaced { get; init; }
+        /// <summary>A piece of the sea (the terrain's water plates). World is a guess from its grid cell; TerrainCentre is the
+        /// middle of the game's box around it.</summary>
+        public bool WaterPlate { get; init; }
     }
 
     public sealed class Result
@@ -87,7 +96,7 @@ public sealed unsafe class WorldCapture
 
     public volatile bool Requested;
     /// <summary>Take the grass along (takes effect with the next capture).</summary>
-    public bool Grass = true;
+    public bool Grass;
     public string Status { get; private set; } = "Not captured yet.";
     /// <summary>Set when a capture finished; taken (and cleared) by the DX12 side.</summary>
     public volatile Result? Completed;
@@ -156,6 +165,19 @@ public sealed unsafe class WorldCapture
                     list.Add(new Instance(path, Matrix4x4.Identity, true, (Vector3)plate->BoundsCenter));
                     plates++;
                 }
+                foreach (var waterPtr in t->WaterPlates)
+                {
+                    var plate = waterPtr.Value;
+                    if (plate == null) continue;
+                    var path = ModelPath(plate->ModelResourceHandle);
+                    if (path == null) continue;
+                    FFXIVClientStructs.FFXIV.Common.Math.AxisAlignedBounds box;
+                    plate->ComputeAxisAlignedBounds(&box);
+                    var size = (float)plate->TileWidth;
+                    var cell = new Vector3(size * (plate->GridCoordinates.TileX + 0.5f), 0, size * (plate->GridCoordinates.TileZ + 0.5f));
+                    var centre = ((Vector3)box.Min + (Vector3)box.Max) * 0.5f;
+                    list.Add(new Instance(path, Matrix4x4.CreateTranslation(cell), false, centre) { WaterPlate = true });
+                }
                 break;
             }
         }
@@ -195,6 +217,11 @@ public sealed unsafe class WorldCapture
                 if (++done % 100 == 0) Status = $"Loading models: {done} unique so far...";
             }
             PlaceTerrain(data, result);
+            PlaceSea(result);
+            foreach (var g in result.Geometries.Values) FlattenWater(g, result);
+            MeasureWater(result);
+            var flowing = result.Geometries.Values.Sum(g => FindFlow(g, result));
+            if (flowing > 0) Plugin.Log.Information($"Water: {flowing:N0} square metres of it flow.");
             if (Grass)
             {
                 try { Plugin.Log.Information("Grass: " + GrassCapture.Add(data, result, p => LoadGeometry(data, p, result), p => LoadTexture(data, p, result, 1024))); }
@@ -242,6 +269,174 @@ public sealed unsafe class WorldCapture
             placed++;
         }
         Plugin.Log.Information($"Ground: {placed} pieces placed by terrain.tera, {kept} by their box. The box way would be off by up to {worst.X:F2}, {worst.Y:F2}, {worst.Z:F2} m.");
+    }
+
+    /// <summary>The sea: its grid cell if that agrees with the game's box around it, else the box.</summary>
+    private static void PlaceSea(Result result)
+    {
+        int byCell = 0, byBox = 0;
+        var worst = 0f;
+        for (var i = 0; i < result.Instances.Count; i++)
+        {
+            var inst = result.Instances[i];
+            if (!inst.WaterPlate || !result.Geometries.TryGetValue(inst.Path, out var g) || g.Indices.Length == 0) continue;
+            var middle = (g.Min + g.Max) * 0.5f;
+            var off = Vector3.Distance(inst.World.Translation + middle, inst.TerrainCentre);
+            worst = MathF.Max(worst, off);
+            if (off < 0.5f) byCell++;
+            else { result.Instances[i] = inst with { World = Matrix4x4.CreateTranslation(inst.TerrainCentre - middle) }; byBox++; }
+        }
+        if (byCell + byBox > 0) Plugin.Log.Information($"Sea: {byCell} pieces placed by their grid cell, {byBox} by the game's box (cell and box up to {worst:F2} m apart).");
+    }
+
+    /// <summary>The game bends its flat waters upwards along beaches, so that they lie on the sand like a carpet (by up to a
+    /// metre at Costa del Sol). Water is level: put those edges back down; the sand then rises out of it by itself.</summary>
+    private static void FlattenWater(Geometry g, Result result)
+    {
+        var byHeight = new Dictionary<int, float>();            // area of level water by height (2 cm steps)
+        var total = 0f;
+        var sloping = new HashSet<int>();                       // vertices of gentle slopes
+        var steep = new HashSet<int>();                         // waterfalls and the like: leave them
+        foreach (var part in g.Parts)
+        {
+            if (part.Material < 0 || !result.Materials[part.Material].IsWater) continue;
+            for (var i = (int)part.IndexStart; i + 2 < part.IndexStart + part.IndexCount; i += 3)
+            {
+                int a = (int)g.Indices[i], b = (int)g.Indices[i + 1], c = (int)g.Indices[i + 2];
+                Vector3 At(int v) => new(g.Positions[v * 3], g.Positions[v * 3 + 1], g.Positions[v * 3 + 2]);
+                var cross = Vector3.Cross(At(b) - At(a), At(c) - At(a));
+                var flatArea = MathF.Abs(cross.Y) * 0.5f;
+                var up = MathF.Abs(cross.Y) / MathF.Max(cross.Length(), 1e-9f);
+                total += flatArea;
+                if (up > 0.9999f)
+                {
+                    var step = (int)MathF.Round(At(a).Y * 50);
+                    byHeight[step] = byHeight.GetValueOrDefault(step) + flatArea;
+                }
+                foreach (var v in new[] { a, b, c }) (up > 0.9f ? sloping : steep).Add(v);
+            }
+        }
+        if (byHeight.Count == 0) return;
+        var level = byHeight.MaxBy(h => h.Value);
+        if (level.Value < total * 0.5f) return;                 // a river running downhill
+        foreach (var v in sloping)
+            if (!steep.Contains(v) && g.Positions[v * 3 + 1] - level.Key / 50f is > 0 and < 1.6f) g.Positions[v * 3 + 1] = level.Key / 50f;
+    }
+
+    /// <summary>How far the wind can blow over each water: its area divided by its length, so a long river counts with its width
+    /// (the game uses its river shader for lakes too). All pieces at the same height (within a metre) count together,
+    /// whatever their material: the game cuts the sea into an open part and strips along the beach.</summary>
+    private static void MeasureWater(Result result)
+    {
+        var sizes = new Dictionary<int, (Vector2 Min, Vector2 Max, float Area, float Top)>();
+        var heights = new Dictionary<int, HashSet<int>>();      // of each material
+        foreach (var inst in result.Instances)
+        {
+            if (inst.IsTerrain || !result.Geometries.TryGetValue(inst.Path, out var g)) continue;
+            foreach (var part in g.Parts)
+            {
+                if (part.Material < 0 || !result.Materials[part.Material].IsWater) continue;
+                Vector3 min = new(float.MaxValue), max = new(float.MinValue);
+                for (var c = 0; c < 8; c++)
+                {
+                    var p = Vector3.Transform(new Vector3((c & 1) == 0 ? g.Min.X : g.Max.X, (c & 2) == 0 ? g.Min.Y : g.Max.Y, (c & 4) == 0 ? g.Min.Z : g.Max.Z), inst.World);
+                    min = Vector3.Min(min, p); max = Vector3.Max(max, p);
+                }
+                float area = 0, height = 0;
+                for (var i = (int)part.IndexStart; i + 2 < part.IndexStart + part.IndexCount; i += 3)
+                {
+                    Vector3 Corner(int c) { var v = (int)g.Indices[i + c] * 3; return Vector3.Transform(new Vector3(g.Positions[v], g.Positions[v + 1], g.Positions[v + 2]), inst.World); }
+                    var a = MathF.Abs(Vector3.Cross(Corner(1) - Corner(0), Corner(2) - Corner(0)).Y) * 0.5f;
+                    area += a;
+                    height += a * (Corner(0).Y + Corner(1).Y + Corner(2).Y) / 3;
+                }
+                var top = area > 0 ? height / area : max.Y;
+                var key = (int)MathF.Round(top);
+                if (!heights.TryGetValue(part.Material, out var at)) heights[part.Material] = at = new HashSet<int>();
+                at.Add(key);
+                var now = sizes.TryGetValue(key, out var s) ? s : (Min: new Vector2(float.MaxValue), Max: new Vector2(float.MinValue), Area: 0f, Top: top);
+                sizes[key] = (Vector2.Min(now.Min, new Vector2(min.X, min.Z)), Vector2.Max(now.Max, new Vector2(max.X, max.Z)), now.Area + area, now.Top);
+            }
+        }
+        static float Fetch((Vector2 Min, Vector2 Max, float Area, float Top) w) => 2 * w.Area / MathF.Max(1, Vector2.Distance(w.Min, w.Max));
+        foreach (var (material, at) in heights)
+            result.Materials[material] = result.Materials[material] with { Fetch = Fetch(sizes[at.MaxBy(h => sizes[h].Area)]) };
+        foreach (var (_, water) in sizes.OrderByDescending(s => s.Value.Area).Take(4))
+        {
+            Plugin.Log.Information($"Water: at height {water.Top:F2}, {water.Area:F0} square metres, {Fetch(water):F0} m for the wind.");
+        }
+    }
+
+    /// <summary>
+    /// Which way and how fast rivers flow, written into the second uv of water (metres per second towards x and z; zero = still).
+    /// On models with the river shader the picture's second axis (v) runs downstream (docs/findings.md, "Rivers"); the steeper,
+    /// the faster. Flat and wide ones are lakes. Smoothed, so that neighbouring triangles don't tear the waves apart.
+    /// Returns the square metres that flow.
+    /// </summary>
+    private static double FindFlow(Geometry g, Result result)
+    {
+        double flowing = 0;
+        foreach (var part in g.Parts)
+        {
+            if (part.Material < 0 || !result.Materials[part.Material].IsWater) continue;
+            var width = result.Materials[part.Material].Fetch;
+            var river = result.Materials[part.Material].IsRiver;
+            // Corners at the same spot count as one (the model splits them where its picture has a seam).
+            var spots = new Dictionary<(int, int, int), int>();
+            var spot = new Dictionary<int, int>();
+            var flow = new List<Vector3>();                     // x, z = direction x area; y = slope x area
+            var area = new List<float>();
+            var sides = new HashSet<(int, int)>();
+            var end = part.IndexStart + part.IndexCount;
+            Vector3 At(int v) => new(g.Positions[v * 3], g.Positions[v * 3 + 1], g.Positions[v * 3 + 2]);
+            for (var i = part.IndexStart; i < end; i++)
+            {
+                var v = (int)g.Indices[i];
+                g.Uvs[v * 8 + 4] = g.Uvs[v * 8 + 5] = 0;
+                if (spot.ContainsKey(v)) continue;
+                var p = At(v) * 50;
+                var key = ((int)MathF.Round(p.X), (int)MathF.Round(p.Y), (int)MathF.Round(p.Z));
+                if (!spots.TryGetValue(key, out var s)) { spots[key] = s = flow.Count; flow.Add(default); area.Add(0); }
+                spot[v] = s;
+            }
+            if (!river) continue;
+            for (var i = (int)part.IndexStart; i + 2 < end; i += 3)
+            {
+                int a = (int)g.Indices[i], b = (int)g.Indices[i + 1], c = (int)g.Indices[i + 2];
+                Vector3 e1 = At(b) - At(a), e2 = At(c) - At(a), n = Vector3.Cross(e1, e2);
+                var size = n.Length();
+                float u1 = g.Uvs[b * 8] - g.Uvs[a * 8], v1 = g.Uvs[b * 8 + 1] - g.Uvs[a * 8 + 1], u2 = g.Uvs[c * 8] - g.Uvs[a * 8], v2 = g.Uvs[c * 8 + 1] - g.Uvs[a * 8 + 1];
+                var turn = u1 * v2 - v1 * u2;
+                if (size < 1e-5f || MathF.Abs(turn) < 1e-9f) continue;
+                var along = (e2 * u1 - e1 * u2) / turn;
+                var level = new Vector2(along.X, along.Z);
+                if (level.LengthSquared() < 1e-9f) continue;
+                level = Vector2.Normalize(level);
+                var slope = MathF.Sqrt(n.X * n.X + n.Z * n.Z) / MathF.Max(MathF.Abs(n.Y), size * 0.2f);
+                foreach (var v in new[] { a, b, c }) { flow[spot[v]] += new Vector3(level.X, MathF.Min(slope, 1), level.Y) * size; area[spot[v]] += size; }
+                foreach (var (p, q) in new[] { (spot[a], spot[b]), (spot[b], spot[c]), (spot[c], spot[a]) }) if (p != q) sides.Add(p < q ? (p, q) : (q, p));
+            }
+            for (var i = 0; i < flow.Count; i++) if (area[i] > 0) flow[i] /= area[i];
+            for (var round = 0; round < 3; round++)
+            {
+                var sum = flow.ToArray();
+                var count = new int[flow.Count];
+                foreach (var (p, q) in sides) { sum[p] += flow[q]; sum[q] += flow[p]; count[p]++; count[q]++; }
+                for (var i = 0; i < flow.Count; i++) flow[i] = sum[i] / (1 + count[i]);
+            }
+            float Speed(float slope) => MathF.Min(0.7f * Math.Clamp((120 - width) / 80, 0, 1) + 4.5f * MathF.Sqrt(MathF.Max(slope - 0.002f, 0)), 2.8f);
+            foreach (var (v, s) in spot)
+            {
+                g.Uvs[v * 8 + 4] = flow[s].X * Speed(flow[s].Y);
+                g.Uvs[v * 8 + 5] = flow[s].Z * Speed(flow[s].Y);
+            }
+            for (var i = (int)part.IndexStart; i + 2 < end; i += 3)
+            {
+                int a = (int)g.Indices[i], b = (int)g.Indices[i + 1], c = (int)g.Indices[i + 2];
+                if (new Vector2(g.Uvs[a * 8 + 4], g.Uvs[a * 8 + 5]).Length() > 0.1f) flowing += MathF.Abs(Vector3.Cross(At(b) - At(a), At(c) - At(a)).Y) * 0.5f;
+            }
+        }
+        return flowing;
     }
 
     private static Geometry? LoadGeometry(Lumina.GameData data, string path, Result result)
@@ -336,6 +531,8 @@ public sealed unsafe class WorldCapture
                 Surface = LoadSurface(data, Map(NormalMap0), Map(SpecularMap0), result),
                 Texture2 = IsReal(second) ? LoadTexture(data, second, result) : -1,
                 Surface2 = IsReal(second) ? LoadSurface(data, Map(NormalMap1), Map(SpecularMap1), result) : -1,
+                Glow = emissive.X + emissive.Y + emissive.Z > 0.001f ? LoadGlow(data, tex, diffuse?.TexturePath ?? "", Map(SpecularMap0), result) : -1,
+                IsRiver = shader.Contains("river", StringComparison.OrdinalIgnoreCase),
                 DiffuseColor2 = diffuse2, ColourScale = colourScale * surfaceScale, SurfaceScale = surfaceScale, Bumpiness = bumps,
             });
             if (isWater) result.WaterMaterials++;
@@ -407,6 +604,40 @@ public sealed unsafe class WorldCapture
         }
         result.TextureIndex[key] = index;
         return index;
+    }
+
+    /// <summary>The game's glow (bg.shpk) = glow colour x the surface's own colour x the shine picture's alpha. The last two
+    /// in one picture (stored as a square root, like colours).</summary>
+    private static int LoadGlow(Lumina.GameData data, int colour, string path, string specular, Result result)
+    {
+        if (colour < 0) return -1;
+        var key = path + "|glow|" + specular;
+        if (result.TextureIndex.TryGetValue(key, out var existing)) return existing;
+        var c = result.Textures[colour];
+        TextureData? mask = null;
+        try
+        {
+            var tex = IsReal(specular) ? data.GetFile<Lumina.Data.Files.TexFile>(specular) : null;
+            if (tex != null)
+            {
+                var mip = 0;
+                while (mip + 1 < tex.Header.MipCount && tex.TextureBuffer.WidthOfMipmap(mip) > c.Width) mip++;
+                var small = tex.TextureBuffer.Filter(mip, 0, Lumina.Data.Files.TexFile.TextureFormat.B8G8R8A8);
+                mask = new TextureData { Width = small.Width, Height = small.Height, Bgra = small.RawData };
+            }
+        }
+        catch (Exception e) { Plugin.Log.Debug($"Texture load failed {specular}: {e.Message}"); }
+        var glow = new TextureData { Width = c.Width, Height = c.Height, Bgra = new byte[c.Width * c.Height * 4] };
+        for (var y = 0; y < c.Height; y++)
+        for (var x = 0; x < c.Width; x++)
+        {
+            var o = (y * c.Width + x) * 4;
+            var a = mask == null ? 1 : MathF.Sqrt(mask.Bgra[(y * mask.Height / c.Height * mask.Width + x * mask.Width / c.Width) * 4 + 3] / 255f);
+            for (var k = 0; k < 3; k++) glow.Bgra[o + k] = (byte)(c.Bgra[o + k] * a + 0.5f);
+            glow.Bgra[o + 3] = 255;
+        }
+        result.Textures.Add(glow);
+        return result.TextureIndex[key] = result.Textures.Count - 1;
     }
 
     private static int LoadTexture(Lumina.GameData data, string path, Result result, int most = 256)

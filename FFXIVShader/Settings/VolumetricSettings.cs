@@ -46,6 +46,10 @@ public class VolumetricSettings
     /// <summary>0 = the game's sky, 1 = ours.</summary>
     public float SkyMix = 0.85f;
     public float SunDisk = 1.0f;
+    /// <summary>How wide our moon is, degrees of the sky (the real one: 0.5). 0 = the game's moon.</summary>
+    public float MoonSize = 3.0f;
+    /// <summary>Off: the moon follows the game's moon phases.</summary>
+    public bool AlwaysFullMoon = true;
 
     // --- Volumetric clouds ---
     public bool CloudsEnabled = true;
@@ -53,20 +57,16 @@ public class VolumetricSettings
     public bool CloudsFollowWeather = true;
     /// <summary>With CloudsFollowWeather: more or less cloud than the weather's normal amount (1 = normal).</summary>
     public float CloudAmount = 1f;
-    // CloudCoverage, CloudDensity, CloudThickness and CloudShadow are used only when CloudsFollowWeather is off.
-    /// <summary>How much of the sky is covered (0 = clear, 1 = overcast).</summary>
+    // CloudCoverage to CloudThickness and CloudShadow are used only when CloudsFollowWeather is off.
+    /// <summary>Low clouds: how much of the sky is covered (0 = clear, 1 = overcast).</summary>
     public float CloudCoverage = 0.5f;
+    /// <summary>Low clouds: 0 = flat sheets, 1 = towering heaps.</summary>
+    public float CloudHeaps = 0.6f;
+    /// <summary>Cover of the thin, torn layer in the middle and of the ice veils high up.</summary>
+    public float CloudMiddle = 0.4f, CloudHigh = 0.5f;
     /// <summary>Thickness (extinction per world unit) inside a cloud.</summary>
     public float CloudDensity = 0.03f;
-    /// <summary>Cloud base, in world units above the camera.</summary>
-    public float CloudBottom = 350f;
-    public float CloudThickness = 600f;
-    /// <summary>Size of the cloud pattern (world units per noise tile): larger = bigger clouds.</summary>
-    public float CloudScale = 2600f;
-    public float CloudSunLight = 1.0f;
-    public float CloudAmbient = 0.9f;
-    /// <summary>Distance over which clouds fade into the sky towards the horizon.</summary>
-    public float CloudFade = 14000f;
+    public float CloudThickness = 1000f;
     public float WindSpeed = 12f;
     /// <summary>Wind direction in degrees.</summary>
     public float WindDirection = 35f;
@@ -74,12 +74,6 @@ public class VolumetricSettings
     public float CloudShadow = 0.55f;
     /// <summary>Brightness of the sunlit haze (god rays through gaps in the clouds).</summary>
     public float SunRays = 1.0f;
-    /// <summary>How hazy the air below the clouds is (extinction per world unit near the camera; 0 = off).</summary>
-    public float RayHaze = 0.00007f;
-    /// <summary>How quickly that haze thins with height (world units per e-fold).</summary>
-    public float RayHazeHeight = 900f;
-    /// <summary>Quality: samples per ray through the cloud layer (half resolution).</summary>
-    public int CloudSteps = 64;
 
     // --- Shadow lookup ---
     public float ShadowBias = 0.0005f;

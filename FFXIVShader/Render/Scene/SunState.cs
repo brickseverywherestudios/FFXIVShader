@@ -69,6 +69,42 @@ public static unsafe class SunState
         Indoors = framesWithout > 150;
     }
 
+    /// <summary>
+    /// The soft light of a place without a sky (dungeons, rooms). The area's designers set three colours (EnvState + 0x20,
+    /// docs/findings.md, "Light of a place"): daylight, night light and an even extra. Their colours are what the place should
+    /// feel like; how bright it may get is ours.
+    /// </summary>
+    public static Vector3 PlaceLight()
+    {
+        var env = EnvManager.Instance();
+        if (env == null) return new Vector3(0.03f);
+        var c = (Vector3*)((byte*)&env->EnvState + 0x20);
+        Vector3 day = c[0], night = c[1], even = c[2];
+        var light = even + Vector3.Lerp(night, day, Daylight) * 0.25f;
+        if (Territory != placeLogged)
+        {
+            placeLogged = Territory;
+            Plugin.Log.Information(FormattableString.Invariant($"Place without a sky {Territory}: day {day}, night {night}, even {even}, daylight {Daylight:0.00}."));
+        }
+        if (!float.IsFinite(light.X + light.Y + light.Z) || light.X < 0 || light.Y < 0 || light.Z < 0) return new Vector3(0.03f);
+        var luma = Vector3.Dot(light, new Vector3(0.2126f, 0.7152f, 0.0722f));
+        if (luma < 1e-4f) return new Vector3(0.03f);
+        return light * (Math.Clamp(luma, 0.07f, 0.25f) / luma);
+    }
+
+    /// <summary>
+    /// The moon's phase as an angle (0 = new, pi = full). The game's months have 32 days of 70 minutes, a new phase every 4.
+    /// Never quite new: a thin crescent is the least.
+    /// </summary>
+    public static float MoonPhase(bool full)
+    {
+        if (full) return MathF.PI;
+        var day = DateTimeOffset.UtcNow.ToUnixTimeSeconds() / 4200 % 32;
+        return Math.Max(day / 4, 0.7f) * MathF.PI / 4;
+    }
+
+    private static uint placeLogged = uint.MaxValue;
+
     private static bool ReadUnit(byte* p, out Vector3 v)
     {
         v = *(Vector3*)p;

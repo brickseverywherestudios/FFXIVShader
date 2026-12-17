@@ -23,11 +23,12 @@ public sealed partial class DebugWindow
         ImGui.SliderInt("Quality (light paths per pixel)##core", ref s.Paths, 1, 8);
         if (ImGui.IsItemDeactivatedAfterEdit()) cfg.Save();
         ImGui.SetNextItemWidth(200);
-        ImGui.Combo("Look at##core", ref s.View, new[] { "The picture", "Before NVIDIA's clean-up", "Surface colours", "Surface directions", "Hair-edge layer", "Light only", "Hair strand direction", "Characters in our copy's colours", "Scenery in our copy's colours", "Scenery in our copy's directions" }, 10);
+        ImGui.Combo("Look at##core", ref s.View, new[] { "The picture", "Before NVIDIA's clean-up", "Surface colours", "Surface directions", "Hair-edge layer", "Light only", "Hair strand direction", "Characters in our copy's colours", "Scenery in our copy's colours", "Scenery in our copy's directions", "Our copy alone" }, 11);
         ImGui.SameLine();
         ImGui.Checkbox("Lights off (solid things must turn black)##core", ref s.LightsOff);
         if (ImGui.Checkbox("Real hair strands (test)##core", ref s.StrandHair)) plugin.Configuration.Save();
-        if (ImGui.Checkbox("Grass shadows and reflections##core", ref s.Grass))
+        if (ImGui.Checkbox("Our own water (test)##core", ref s.OwnWater)) plugin.Configuration.Save();
+        if (ImGui.Checkbox("Grass in our copy (test: wrong shapes)##core", ref s.GrassCopy))
         {
             plugin.Configuration.Save();
             plugin.Scene.Capture.Requested = true;
