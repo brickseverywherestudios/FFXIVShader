@@ -3,7 +3,7 @@
     "Author": "brickseverywherestudios",
     "Name": "FFXIV Shader",
     "InternalName": "FFXIVShader",
-    "AssemblyVersion": "0.0.2.0",
+    "AssemblyVersion": "0.0.3.0",
     "Punchline": "Path-traced lighting, water, sky and weather for FFXIV. Development version; needs an NVIDIA RTX card.",
     "Description": "Development version. Lights the world with its own path tracer (sun, sky, bounced light, shadows, reflections), cleaned up by NVIDIA DLSS Ray Reconstruction, which the plugin downloads from NVIDIA on first start after you accept NVIDIA's licence. Own water and rivers, layered clouds that follow the weather, moon and Milky Way, wind, rain and fog. Needs an NVIDIA RTX card; game upscaling on FSR 100% or off.",
     "RepoUrl": "https://github.com/brickseverywherestudios/FFXIVShader",
@@ -16,9 +16,9 @@
     "DalamudApiLevel": 15,
     "IsHide": false,
     "IsTestingExclusive": false,
-    "LastUpdate": 1797477757,
-    "DownloadLinkInstall": "https://github.com/brickseverywherestudios/FFXIVShader/releases/download/v0.0.2.0/latest.zip",
-    "DownloadLinkUpdate": "https://github.com/brickseverywherestudios/FFXIVShader/releases/download/v0.0.2.0/latest.zip",
-    "DownloadLinkTesting": "https://github.com/brickseverywherestudios/FFXIVShader/releases/download/v0.0.2.0/latest.zip"
+    "LastUpdate": 1797480025,
+    "DownloadLinkInstall": "https://github.com/brickseverywherestudios/FFXIVShader/releases/download/v0.0.3.0/latest.zip",
+    "DownloadLinkUpdate": "https://github.com/brickseverywherestudios/FFXIVShader/releases/download/v0.0.3.0/latest.zip",
+    "DownloadLinkTesting": "https://github.com/brickseverywherestudios/FFXIVShader/releases/download/v0.0.3.0/latest.zip"
   }
 ]
